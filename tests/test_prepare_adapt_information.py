@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import prepare_adapt_information as prepare
+import api_task_docs
 
 
 class AdaptInformationTests(unittest.TestCase):
@@ -43,6 +44,24 @@ class AdaptInformationTests(unittest.TestCase):
             conn.execute('ALTER TABLE "API支持数据" ADD COLUMN "API真正名字" TEXT')
             conn.execute('ALTER TABLE "API支持数据" ADD COLUMN "适配策略" TEXT DEFAULT "补充testcase"')
         self.output = self.task / 'adapt-information.json'
+        # These cases isolate selection/checkpoint behavior; document IO has its
+        # own inventory/HTML integration tests in test_api_task_docs.py.
+        mocked = patch.object(prepare, 'download_api_docs', side_effect=self.mock_docs)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
+    def mock_docs(self, run, targets, version):
+        result = {}
+        for name in targets:
+            path = Path('api-docs')/version/(name+'.html')
+            (run/path).parent.mkdir(parents=True, exist_ok=True)
+            (run/path).write_text('<html>fixture API reference</html>', encoding='utf-8')
+            result[name] = path.as_posix()
+        return result
+
+    def task_output(self, branches, version='main'):
+        return {'task-branches':branches, 'api-docs':{
+            b[len('adapt-'):]:f'api-docs/{version}/{b[len("adapt-"):]}.html' for b in branches}}
 
     def description(self, text, venv='data/venv/python-3.11.17', **fields):
         self.basic.write_text(json.dumps({'problem-description':text, 'venv':venv, **fields},
@@ -66,11 +85,11 @@ class AdaptInformationTests(unittest.TestCase):
                 result = self.run_prepare()
                 self.assertEqual(result['status'], 'ADAPT_INFORMATION_READY')
                 self.assertEqual(result['skipped_apis'], ['torch.nn.functional.relu'])
-                self.assertEqual(json.loads(self.output.read_bytes()), {'task-branches':['adapt-view']})
+                self.assertEqual(json.loads(self.output.read_bytes()), self.task_output(['adapt-view'], '2.14'))
         self.description(batch)
         self.run_prepare()
         self.assertEqual(json.loads(self.output.read_bytes()),
-                         {'task-branches':['adapt-Tensor.add', 'adapt-torch.nn.functional.relu']})
+                         self.task_output(['adapt-Tensor.add', 'adapt-torch.nn.functional.relu']))
         self.assertEqual(self.database.read_bytes(), before)
         self.assertFalse((self.task/'api-refresh').exists())
 
@@ -103,12 +122,12 @@ class AdaptInformationTests(unittest.TestCase):
         self.description('需要适配torch.Tensor.add、torch.nn.functional.relu。另有 torch.already_done。')
         before = self.database.read_bytes()
         result = self.run_prepare()
-        self.assertEqual(json.loads(self.output.read_text(encoding='utf-8')), {'task-branches':[
-            'adapt-Tensor.add', 'adapt-torch.nn.functional.relu']})
+        self.assertEqual(json.loads(self.output.read_text(encoding='utf-8')), self.task_output([
+            'adapt-Tensor.add', 'adapt-torch.nn.functional.relu']))
         self.assertEqual(result['matched'],3)
         self.assertEqual(result['skipped_apis'],['torch.already_done'])
         self.assertEqual(self.database.read_bytes(),before)
-        self.assertEqual({p.name for p in self.task.iterdir()}, {'basic_information.json','adapt-information.json'})
+        self.assertEqual({p.name for p in self.task.iterdir()}, {'basic_information.json','adapt-information.json','api-docs'})
 
     def test_single_step_zero_description_and_deduplicated_aliases(self):
         self.description('API `torch.Tensor.add` needs adaptation; 同一接口 Tensor.add，torch.Tensor.add().')
@@ -159,7 +178,8 @@ class AdaptInformationTests(unittest.TestCase):
         before_db, before_mapping = self.database.read_bytes(), mapping.read_bytes()
         result = self.run_prepare()
         self.assertEqual(json.loads(self.output.read_text())['task-branches'],
-                         ['adapt-torch.new_alias', 'adapt-torch.new_docgone', 'adapt-torch.new_public'])
+                         ['adapt-Tensor.add', 'adapt-torch.new_docgone', 'adapt-torch.new_public'])
+        self.assertNotIn('torch.new_alias',json.loads(self.output.read_text())['api-docs'])
         self.assertEqual(result['resolved_apis']['torch.new_alias'], 'Tensor.add')
         self.assertEqual(set(result['skipped_apis']),
                          {'torch.new_offline','torch.new_internal','torch.new_done','torch.new_disabled'})
@@ -203,7 +223,7 @@ class AdaptInformationTests(unittest.TestCase):
         self.run_prepare()
         self.assertEqual(json.loads(self.output.read_text())['task-branches'], ['adapt-Tensor.add'])
 
-    def test_shorter_representative_reuses_existing_task_and_checkpoint(self):
+    def test_old_alias_mapping_does_not_override_canonical_task_or_docs(self):
         with self.connection() as conn:
             conn.executemany('INSERT INTO "API支持数据" '
                              '("API名称","本地是否适配","是否对外","是否支持","API真正名字","适配策略") '
@@ -213,19 +233,26 @@ class AdaptInformationTests(unittest.TestCase):
         task = 'adapt-torch.new_api'
         mapping = self.root/'data/branch-mapping.json'
         mapping.write_text(json.dumps({task:'existing-work','fix-timeout':'other-work'}), encoding='utf-8')
-        checkpoint = {'workflow-version':2,'status':'FAILED','branch':'existing-work',
-                      'requested-branches':[task],'remaining-branches':[task]}
-        self.output.write_text(json.dumps({'task-branches':[task],'development-branch':'existing-work',
-                                          'git-control':checkpoint}), encoding='utf-8')
         before_mapping, before_db = mapping.read_bytes(), self.database.read_bytes()
         self.description('API `torch.new_api`; API `torch.a`')
         self.run_prepare()
         saved = json.loads(self.output.read_text(encoding='utf-8'))
-        self.assertEqual(saved['task-branches'], [task])
-        self.assertEqual(saved['development-branch'], 'existing-work')
-        self.assertEqual(saved['git-control'], checkpoint)
+        self.assertEqual(saved['task-branches'], ['adapt-torch.a'])
+        self.assertEqual(set(saved['api-docs']), {'torch.a'})
         self.assertEqual(mapping.read_bytes(), before_mapping)
         self.assertEqual(self.database.read_bytes(), before_db)
+
+    def test_alias_and_canonical_input_have_one_canonical_task_for_fixed_and_nightly(self):
+        with self.connection() as conn:
+            conn.execute('UPDATE "API支持数据" SET "API真正名字"=? WHERE "API名称"=?',('Tensor.add','view'))
+            conn.execute('CREATE TABLE "API支持数据_2.15" AS SELECT * FROM "API支持数据"')
+        for prefix in ['', 'torch-2.15.0/']:
+            with self.subTest(prefix=prefix):
+                self.description('API `view` `torch.Tensor.add` needs adaptation','data/venv/'+prefix+'python-3.11.17')
+                self.run_prepare()
+                saved=json.loads(self.output.read_text(encoding='utf-8'))
+                self.assertEqual(saved['task-branches'],['adapt-Tensor.add'])
+                self.assertEqual(list(saved['api-docs']),['Tensor.add'])
 
     def test_supported_representative_is_not_dispatched_again(self):
         with self.connection() as conn:
@@ -386,15 +413,21 @@ class AdaptInformationTests(unittest.TestCase):
         scripts = self.root/'scripts'
         scripts.mkdir()
         source = Path(prepare.__file__).resolve().parent
-        for name in ['prepare_adapt_information.py','branch_mapping.py','refresh_api_support_db.py','api_refresh_runtime.py','api_first_seen.py']:
+        for name in ['prepare_adapt_information.py','branch_mapping.py','refresh_api_support_db.py','api_refresh_runtime.py','api_first_seen.py',
+                     'api_task_docs.py','extract_docs_inventory.py']:
             (scripts/name).write_bytes((source/name).read_bytes())
         self.description('API `Tensor.add` needs adaptation')
+        from test_extract_docs_inventory import inventory
+        def fetch(url):
+            return (inventory([('torch.Tensor.add','py:method','generated/torch.Tensor.add.html#$')])
+                    if url.endswith('/objects.inv') else b'<html>Tensor.add documentation</html>'), url
+        expected_docs = api_task_docs.download_api_docs(self.task, {'Tensor.add':'Tensor.add'}, 'main', fetch=fetch)
         result = subprocess.run([sys.executable,'-B',str(scripts/'prepare_adapt_information.py'),
                                  '--basic-information',str(self.basic),'--database',str(self.database)],
                                 capture_output=True,text=True,encoding='utf-8')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(json.loads(result.stdout)['branches'],1)
-        self.assertEqual(json.loads(self.output.read_text(encoding='utf-8')), {'task-branches':['adapt-Tensor.add']})
+        self.assertEqual(json.loads(self.output.read_text(encoding='utf-8')), {'task-branches':['adapt-Tensor.add'], 'api-docs':expected_docs})
 
 
     def test_changed_selection_clears_old_step3_result_only(self):

@@ -9,7 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from refresh_api_support_db import ROOT, BUSINESS_COLUMNS, has_value as text, read_json, require_nightly, resolve, stage_output
+from refresh_api_support_db import ROOT, BUSINESS_COLUMNS, OFFLINE_STATES, has_value as text, read_json, require_nightly, resolve, stage_output
 
 COLUMNS = BUSINESS_COLUMNS
 DEFAULTS = {'是否支持': '未提供', 'API等级': 'L2',
@@ -146,7 +146,7 @@ def validate_fields(fields, original):
         elif text(original[column]):
             require(fields[column] == original[column], f'{name}: preserve {column}')
     for column, default in DEFAULTS.items():
-        if column == '分类待审核' and classification_added:
+        if column == '本地是否适配' or (column == '分类待审核' and classification_added):
             continue
         old = original[column]
         expected = old if text(old) else default
@@ -236,7 +236,7 @@ def complete(basic_information, database=None, new_apis=None, entries=None, *, r
         for name in names:
             row = conn.execute('SELECT * FROM "API支持数据" WHERE "API名称"=?', (name,)).fetchone()
             require(row is not None, f'{name}: not registered by refresh')
-            require(row['是否对外'] == '是' and row['是否支持'] != 'API删除，待下线',
+            require(row['是否对外'] == '是' and row['是否支持'] not in OFFLINE_STATES,
                     f'{name}: only available public APIs can be completed')
             require('API真正名字' not in columns or not row['API真正名字'],
                     f'{name}: complete the representative instead of an alias')

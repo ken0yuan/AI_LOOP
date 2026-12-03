@@ -66,13 +66,14 @@ def inventory_targets(data, base_url):
             continue
         if uri.endswith('$'):
             uri = uri[:-1] + original
-        page, anchor = urldefrag(urljoin(base_url + '/', uri))
+        target = urljoin(base_url + '/', uri)
+        page, anchor = urldefrag(target)
         name = normalize_name(original)
         if not name.startswith('torch.') or not page.startswith(base_url + '/'):
             raise ValueError('API entry has no local declaration target: ' + original)
-        if name in targets and targets[name] != page:
+        if name in targets and targets[name] != target:
             raise ValueError('Conflicting declaration pages for ' + name)
-        targets[name] = page
+        targets[name] = target
     if not targets:
         raise ValueError('Inventory contains no documented PyTorch APIs')
     return targets
@@ -109,7 +110,7 @@ def main():
     for name in targets:
         module, short = name.rsplit('.', 1)
         result.setdefault(module, []).append(short)
-    sigs, sources = {}, {}
+    sigs, sources = {}, dict(targets)
     for module in result:
         result[module] = sorted(set(result[module]))
     result["_signatures"] = sigs

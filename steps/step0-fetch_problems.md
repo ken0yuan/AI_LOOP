@@ -126,7 +126,7 @@ AI_LOOP/
       CI_result.json                         按需：结构化测试结果
 ```
 
-源码和wheel不复制进单次任务目录。Nightly 的 PyTorch 源码放在`data/source_code/pytorch/`，获取时校验新源码后删除旧内容并替换；torch-npu固定使用`data/source_code/torch_npu/`，在原仓库更新实际主线，当前为`master`，随后在同一目录切换到wheel对应提交。wheel直接平铺在`data/wheels/`，该目录只存放`.whl`文件，不按版本、提交或构建另建子目录。同名wheel在校验通过后替换，其他wheel可能保留；本次任务使用哪个文件，以`basic_information.json`中的相对路径为准。
+源码和 wheel 不复制进单次任务目录。Nightly 的 PyTorch 源码放在`data/source_code/pytorch/`，获取时校验新源码后删除旧内容并替换；torch-npu 固定使用`data/source_code/torch_npu/`，在原仓库更新实际主线，当前为`master`，随后在同一目录切换到 wheel 对应提交。Step 0 下载的基线包平铺在 `data/wheels/`，同名文件校验后替换。开发阶段的构建包单独归档到 `data/wheels/builds/<run-id>/<sha256>/`。实际使用的包以 `basic_information.json` 中的路径为准。
 
 ### 1. basic_information.json（必需）
 

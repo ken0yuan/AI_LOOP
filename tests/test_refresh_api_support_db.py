@@ -129,6 +129,119 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual({p.name for p in self.output.parent.iterdir()},
                              {p.name for p in (self.output, self.added_output) if p.exists()})
 
+    def run_document_targets(self, docs, sources):
+        def extract(work):
+            (work / 'docs-api.json').write_text(json.dumps({'_sources': sources}), encoding='utf-8')
+            return set(docs)
+        return refresh.refresh(self.basic, self.database, root=self.root,
+                               extractor=extract, checker=self.checker)
+
+    def test_document_alias_is_added_with_api_deleted_state_and_no_task(self):
+        self.insert('torch.stay')
+        before = self.rows()['torch.stay']
+        name = 'torch._Internal.stay'
+        target = 'https://docs.pytorch.org/docs/main/generated/torch.stay.html#torch.stay'
+        result = self.run_document_targets({name, 'torch.stay'}, {name: target})
+        row = self.rows()[name]
+        self.assertEqual((row['是否支持'], row['API真正名字']), ('API删除，待下线', 'torch.stay'))
+        self.assertEqual(self.rows()['torch.stay'], before)
+        self.assertEqual((result['added'], result['documented_aliases'], result['deferred_new']), (1, 1, 0))
+        self.assertEqual(json.loads(self.added_output.read_text()), [name])
+        self.assertEqual(json.loads(self.output.read_text()), [])
+        from prepare_adapt_information import prepare
+        self.basic.write_text(json.dumps({'venv':'data/venv/python-3.11.17',
+                                         'problem-description':'New API needs adaptation'}))
+        selected = prepare(self.basic, root=self.root)
+        self.assertEqual(selected['status'], 'NO_ADAPTATION_REQUIRED')
+        self.assertEqual(selected['skipped_apis'], [name])
+        self.assert_clean()
+
+    def test_document_alias_removed_from_docs_is_not_kept_in_same_run_added_list(self):
+        self.insert('torch.stay')
+        name = 'torch._Internal.stay'
+        target = 'https://docs.pytorch.org/docs/main/generated/torch.stay.html#torch.stay'
+        self.run_document_targets({name, 'torch.stay'}, {name: target})
+        self.assertEqual(json.loads(self.added_output.read_text()), [name])
+        self.run_document_targets({'torch.stay'}, {})
+        self.assertEqual(self.rows()[name]['是否支持'], 'API删除，待下线')
+        self.assertEqual(json.loads(self.added_output.read_text()), [])
+        self.assertEqual(json.loads(self.output.read_text()), [])
+
+    def test_new_document_alias_and_new_real_target_are_inserted_together(self):
+        name = 'torch._Internal.new_api'
+        result = self.run_document_targets({name, 'torch.new_api'}, {
+            name:'https://docs.pytorch.org/docs/main/generated/torch.new_api.html#torch.new_api'})
+        self.assertEqual(result['added'], 2)
+        self.assertEqual(self.rows()[name]['API真正名字'], 'torch.new_api')
+        self.assertEqual(json.loads(self.added_output.read_text()), sorted([name, 'torch.new_api']))
+        self.assertEqual(json.loads(self.output.read_text()), ['torch.new_api'])
+
+    def test_document_target_can_be_existing_public_row_without_separate_index_key(self):
+        self.insert('torch.stay')
+        before = self.rows()['torch.stay']
+        name = 'torch._Internal.stay'
+        result = self.run_document_targets({name}, {
+            name:'https://docs.pytorch.org/docs/main/generated/torch.stay.html#torch.stay'})
+        self.assertEqual(result['added'], 1)
+        self.assertEqual(self.rows()[name]['API真正名字'], 'torch.stay')
+        self.assertEqual(self.rows()['torch.stay'], before)
+
+    def test_missing_document_target_defers_new_names_and_keeps_existing_row(self):
+        name, target = 'torch._Internal.later', 'torch.later'
+        url = 'https://docs.pytorch.org/docs/main/generated/torch.later.html#torch.later'
+        result = self.run_document_targets({name, target}, {name:url})
+        self.assertEqual((result['added'], result['deferred_new']), (0, 2))
+        self.assertEqual(self.rows(), {})
+        self.assertEqual(json.loads(self.added_output.read_text()), [])
+        report = json.loads((self.task/'log/api-refresh/wheel-api-audit.json').read_text())
+        row = next(r for r in report['rows'] if r['name'] == name)
+        self.assertEqual(row['original_wheel_status'], 'API删除，待下线')
+        self.assertEqual(row['documented_target'], target)
+        self.assertEqual(row['target_result']['status'], 'unresolved')
+        from prepare_adapt_information import prepare
+        self.basic.write_text(json.dumps({'venv':'data/venv/python-3.11.17',
+                                         'problem-description':f'API `{name}` `{target}` needs adaptation'}))
+        selected = prepare(self.basic, root=self.root)
+        self.assertEqual(selected['status'], 'NO_ADAPTATION_REQUIRED')
+        self.assertEqual(set(selected['skipped_apis']), {name, target})
+        self.assertTrue(all('尚未同步' in reason for reason in selected['skip_reasons'].values()))
+        self.insert(name)
+        before = self.rows()[name]
+        self.run_document_targets({name, target}, {name:url})
+        self.assertEqual(self.rows()[name], before)
+
+    def test_document_alias_points_directly_to_object_identity_representative(self):
+        self.insert('torch.stay')
+        with (self.torch/'__init__.py').open('a', encoding='utf-8') as f:
+            f.write('\nlong_stay = stay\n')
+        name = 'torch._Internal.long_stay'
+        self.run_document_targets({name, 'torch.long_stay', 'torch.stay'}, {
+            name:'https://docs.pytorch.org/docs/main/generated/torch.long_stay.html#torch.long_stay'})
+        self.assertEqual(self.rows()[name]['API真正名字'], 'torch.stay')
+        self.assertEqual(self.rows()['torch.long_stay']['API真正名字'], 'torch.stay')
+
+    def test_document_alias_is_rechecked_when_original_name_becomes_accessible(self):
+        self.insert('torch.stay')
+        name = 'torch._Internal.stay'
+        sources = {name:'https://docs.pytorch.org/docs/main/generated/torch.stay.html#torch.stay'}
+        self.run_document_targets({name, 'torch.stay'}, sources)
+        with (self.torch/'__init__.py').open('a', encoding='utf-8') as f:
+            f.write('\n_Internal = SimpleNamespace(stay=stay)\n')
+        self.run_document_targets({name, 'torch.stay'}, sources)
+        self.assertEqual(self.rows()[name]['是否支持'], '未提供')
+        self.assertEqual(self.rows()[name]['API真正名字'], 'torch.stay')
+
+    def test_document_target_dependency_error_does_not_insert_or_offline(self):
+        self.insert('torch.stay')
+        (self.torch/'needs_dep.py').write_text('import not_installed_for_fixture\n', encoding='utf-8')
+        before = self.database.read_bytes()
+        name, target = 'torch._Internal.fn', 'torch.needs_dep.fn'
+        with self.assertRaisesRegex(RuntimeError, 'missing_dependency'):
+            self.run_document_targets({name, target, 'torch.stay'}, {
+                name:'https://docs.pytorch.org/docs/main/generated/torch.fn.html#'+target})
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertFalse(self.added_output.exists())
+
     def test_full_database_update_and_exact_minimal_handoff(self):
         self.insert('torch.stay')
         self.insert('torch.docgone', '不支持')
@@ -302,10 +415,12 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT name FROM fixture_audit').fetchall(), [('torch.new_api',)])
             self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
 
-    def test_documented_existing_name_missing_from_wheel_is_offlined(self):
+    def test_documented_existing_name_missing_from_wheel_is_deferred_unchanged(self):
         self.insert('torch.missing_from_wheel')
-        self.run_refresh({'torch.stay', 'torch.missing_from_wheel'})
-        self.assertEqual(self.rows()['torch.missing_from_wheel']['是否支持'], 'API删除，待下线')
+        before = self.rows()['torch.missing_from_wheel']
+        result = self.run_refresh({'torch.stay', 'torch.missing_from_wheel'})
+        self.assertEqual(self.rows()['torch.missing_from_wheel'], before)
+        self.assertEqual(result['deferred_existing'], 1)
         self.assertIn('torch.missing_from_wheel', self.checked[0])
 
     def test_internal_object_alias_is_not_scanned_or_changed(self):
@@ -496,7 +611,7 @@ cufft_plan_cache = Manager()
         self.run_refresh({'torch.new_api', 'torch.stay'})
         self.assertEqual(json.loads(self.added_output.read_text()), ['torch.stay'])
         self.assertEqual(json.loads(self.output.read_text()), ['torch.stay'])
-        self.assertEqual(self.rows()['torch.new_api']['是否支持'], 'API删除，待下线')
+        self.assertIsNone(self.rows()['torch.new_api']['是否支持'])
 
     def test_missing_internal_name_is_not_promoted(self):
         self.insert('torch.internal', public='否')

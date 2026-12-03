@@ -9,10 +9,10 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from branch_mapping import branch_group, grouped_mapping
 from api_refresh_runtime import locked
+from api_task_docs import download_api_docs
 
-from refresh_api_support_db import NIGHTLY_TABLE, ROOT, match_api_name, read_json, resolve, stage_output, support_table
+from refresh_api_support_db import NIGHTLY_TABLE, ROOT, OFFLINE_STATES, match_api_name, read_json, resolve, stage_output, support_table
 
 TOKENS = re.compile(r'(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*')
 QUOTED_API = re.compile(r'`\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*`')
@@ -83,6 +83,13 @@ def _prepare(basic_information, database, *, root):
     rows = {row['API名称']: dict(row) for row in records}
     if len(rows) != len(records):
         raise ValueError('API名称 must be unique in the support database')
+    deferred_path = basic_path.parent / 'log/api-refresh/deferred-apis.json'
+    deferred = set()
+    if table == NIGHTLY_TABLE and deferred_path.is_file():
+        pending = read_json(deferred_path)
+        if not isinstance(pending, list) or not all(isinstance(n, str) and n for n in pending):
+            raise ValueError('Invalid current-run deferred API names')
+        deferred = {match_api_name(n, rows) or n for n in pending}
     if new_apis:
         names = read_json(basic_path.parent / 'api-refresh/added-apis.json')
         if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
@@ -93,23 +100,11 @@ def _prepare(basic_information, database, *, root):
         names = list(dict.fromkeys(names))
     else:
         try:
-            names = extract_apis(description, rows)
+            names = extract_apis(description, set(rows) | deferred)
         except ValueError as error:
             raise ValueError(f'{table}: {error}') from error
-    mapping_path = root / 'data/branch-mapping.json'
-    groups = grouped_mapping(read_json(mapping_path)) if mapping_path.exists() else {}
-    mapping = groups.get(branch_group(basic, root), {})
-    existing_tasks = {}
-    for task in mapping:
-        if not task.startswith('adapt-'):
-            continue
-        mapped_name = match_api_name(task[len('adapt-'):], rows)
-        if mapped_name is None:
-            continue
-        mapped_row = rows[mapped_name]
-        if mapped_row['是否对外'] == '是' and mapped_row['是否支持'] != 'API删除，待下线':
-            existing_tasks.setdefault(mapped_row['API真正名字'] or mapped_name, task)
     branches, skipped, reasons, resolved = [], [], {}, {}
+    doc_targets = {}
     result = read_json(output) if output.exists() else {}
     if not isinstance(result, dict):
         raise ValueError('Existing adapt-information.json must be a JSON object')
@@ -118,13 +113,23 @@ def _prepare(basic_information, database, *, root):
     withdrawn = set(result.get('withdrawn-apis', []))
     unavailable = False
     for name in names:
+        if name in deferred:
+            skipped.append(name)
+            reasons[name] = '本轮文档与wheel尚未同步，暂缓适配'
+            unavailable = True
+            continue
         row = rows[name]
-        if row['是否对外'] != '是' or row['是否支持'] == 'API删除，待下线':
+        if row['是否对外'] != '是' or row['是否支持'] in OFFLINE_STATES:
             skipped.append(name)
             reasons[name] = '原名称不是可用的对外API'
             unavailable = True
             continue
         target = row['API真正名字'] or name
+        if target in deferred:
+            skipped.append(name)
+            reasons[name] = '正名本轮文档与wheel尚未同步，暂缓适配'
+            unavailable = True
+            continue
         if name in withdrawn or target in withdrawn:
             skipped.append(name)
             reasons[name] = '本批已撤回'
@@ -132,7 +137,7 @@ def _prepare(basic_information, database, *, root):
         representative = rows.get(target)
         if representative is None or representative['API真正名字']:
             raise ValueError(f'{name}: invalid API真正名字; repair the representative relationship')
-        if representative['是否对外'] != '是' or representative['是否支持'] == 'API删除，待下线':
+        if representative['是否对外'] != '是' or representative['是否支持'] in OFFLINE_STATES:
             skipped.append(name)
             reasons[name] = '正名不是可用的对外API'
             unavailable = True
@@ -144,9 +149,10 @@ def _prepare(basic_information, database, *, root):
             unavailable = True
             continue
         if representative['本地是否适配'] == '是':
-            branch = existing_tasks.get(target, 'adapt-' + target)
+            branch = 'adapt-' + target
             if branch not in branches:
                 branches.append(branch)
+                doc_targets[branch[len('adapt-'):]] = target
         elif representative['本地是否适配'] == '否':
             skipped.append(name)
             reasons[name] = '正名的本地是否适配为否'
@@ -178,6 +184,11 @@ def _prepare(basic_information, database, *, root):
         result.pop('dispatcher', None)
     if not branches:
         result.pop('api-status', None)
+    if branches:
+        version = 'main' if table == NIGHTLY_TABLE else table.removeprefix(NIGHTLY_TABLE + '_')
+        result['api-docs'] = download_api_docs(basic_path.parent, doc_targets, version)
+    else:
+        result.pop('api-docs', None)
     result['task-branches'] = branches
     content = (json.dumps(result, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     temporary = stage_output(output, content)

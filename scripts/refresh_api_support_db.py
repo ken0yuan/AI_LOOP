@@ -20,10 +20,11 @@ from api_first_seen import COLUMN as FIRST_SEEN_COLUMN, capture_document_version
 ROOT = Path(__file__).resolve().parents[1]
 NIGHTLY_TABLE = 'API支持数据'
 NORMAL_STATES = {'支持', '不支持', '未提供'}
-OFFLINE_STATES = {'API删除，待下线'}
+WHEEL_MISSING = 'API删除，待下线'
+OFFLINE_STATES = {WHEEL_MISSING}
 REMOVAL_MARKERS = OFFLINE_STATES | {'文档删除，待下线'}
 ALIAS_COLUMN = 'API真正名字'
-EXISTS = {'resolved', 'declared_field', 'documented_alias'}
+EXISTS = {'resolved', 'declared_field'}
 MAIN = 'https://docs.pytorch.org/docs/main'
 BUSINESS_COLUMNS = ('API名称', '是否支持', 'API等级', 'API适配分类', '是否对外',
                     '分类', '细分模块', '细分场景', '适配策略', '本地是否适配', '分类待审核')
@@ -225,7 +226,9 @@ def check_in_wheel(python, scanner, names, work, *, timeout=1800):
         return {}
     inventory = work / 'check-apis.jsonl'
     output = work / 'wheel-api-audit.json'
-    inventory.write_text(''.join(json.dumps({'name': name, 'role': 'py:object', 'url': ''},
+    targets = work / 'document-targets.json'
+    sources = read_json(targets) if targets.is_file() else {}
+    inventory.write_text(''.join(json.dumps({'name': name, 'role': 'py:object', 'url': sources.get(name, '')},
                                             ensure_ascii=False) + '\n' for name in sorted(names)),
                          encoding='utf-8')
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONSAFEPATH='1',
@@ -248,6 +251,9 @@ def check_in_wheel(python, scanner, names, work, *, timeout=1800):
     for row in rows:
         if row['status'] in EXISTS:
             checked[row['name']] = True
+        elif row['status'] == 'documented_alias':
+            # The document target exists, but the original lookup still failed.
+            checked[row['name']] = False
         elif row['status'] == 'unresolved' and row.get('error_type') == 'AttributeError':
             checked[row['name']] = False
         elif row['status'] == 'missing_dependency':
@@ -273,7 +279,8 @@ def stage_output(path, content):
 
 
 def publish(database, initial_state, additions, changes, output, *, first_version=None,
-            promotions=(), aliases=None, ready=None, inherited=None, added_apis=None):
+            promotions=(), aliases=None, ready=None, inherited=None, added_apis=None, deferred=(), deferred_output=None,
+            document_alias_names=()):
     """Write only names/statuses, preserving the rest of each stored row."""
     output.parent.mkdir(parents=True, exist_ok=True)
     old_output = output.read_bytes() if output.exists() else None
@@ -286,6 +293,8 @@ def publish(database, initial_state, additions, changes, output, *, first_versio
     if not set(previous) <= old_public:
         raise ValueError('Existing handoff contains names not present as public APIs in the database')
     old_outputs = {output: old_output}
+    if deferred_output is not None:
+        old_outputs[deferred_output] = deferred_output.read_bytes() if deferred_output.exists() else None
     added_names = set(additions)
     if added_apis is not None:
         added_apis.parent.mkdir(parents=True, exist_ok=True)
@@ -340,19 +349,24 @@ def publish(database, initial_state, additions, changes, output, *, first_versio
         handoff = set()
         for name in set(previous) | eligible:
             row = final.get(name)
-            if not row or row['是否对外'] != '是' or row['是否支持'] in OFFLINE_STATES:
+            if name in deferred or not row or row['是否对外'] != '是' or row['是否支持'] in OFFLINE_STATES:
                 continue
             target = row.get(ALIAS_COLUMN) or name
             representative = final.get(target)
             if (representative and representative['是否对外'] == '是'
+                    and target not in deferred
                     and representative['是否支持'] not in OFFLINE_STATES
                     and missing_fields(representative)):
                 handoff.add(target)
         handoff = sorted(handoff)
         outputs = {output: handoff}
+        if deferred_output is not None:
+            outputs[deferred_output] = sorted(deferred)
         if added_apis is not None:
             outputs[added_apis] = sorted(name for name in added_names
-                                         if final[name]['是否支持'] not in OFFLINE_STATES)
+                                         if name not in deferred and
+                                         (final[name]['是否支持'] not in OFFLINE_STATES or
+                                          name in document_alias_names and final[name].get(ALIAS_COLUMN)))
         for path, names in outputs.items():
             content = (json.dumps(names, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
             temporaries[path] = stage_output(path, content)
@@ -419,22 +433,6 @@ def refresh(basic_information, database=None, new_apis=None, *, root=ROOT,
                    if checker else recovery.check(check_in_wheel, required))
         if set(results) != required or any(type(value) is not bool for value in results.values()):
             raise ValueError('Incomplete wheel existence results')
-        # A docs-only name remains a candidate for the next nightly wheel.
-        inserted = {name for name in additions if results[name]}
-        promotions = {name for name in doc_names if results[name] and name in current
-                      and current[name]['是否对外'] != '是'}
-        doc_to_row = {}
-        for name in doc_names:
-            row_name = name if name in current else (match_api_name(name, public) or name)
-            if results[name] or row_name in public:
-                doc_to_row[name] = row_name
-        changes = {name: '文档删除，待下线' if results[canonical(name)] else 'API删除，待下线'
-                   for name in removals}
-        for name, row_name in doc_to_row.items():
-            if not results[name]:
-                changes[row_name] = 'API删除，待下线'
-            elif row_name in current and current[row_name]['是否支持'] in REMOVAL_MARKERS:
-                changes[row_name] = '未提供'
         report_path = work / 'wheel-api-audit.json'
         report = read_json(report_path) if report_path.is_file() else {}
         # Dependency recovery may have checked subsets in separate processes.
@@ -445,9 +443,50 @@ def refresh(basic_information, database=None, new_apis=None, *, root=ROOT,
             if repeated != results:
                 raise RuntimeError('Wheel API exposure changed during refresh; retry')
             report = read_json(report_path)
+        # Only an explicit official document target, independently resolved in the
+        # same wheel, can register an unavailable original name as an alias.
+        sources_path = work / 'document-targets.json'
+        sources = read_json(sources_path) if sources_path.is_file() else {}
+        document_aliases = {}
+        for row in report.get('rows', []):
+            name, target = row['name'], row.get('documented_target')
+            if (row['status'] != 'documented_alias' or name not in doc_names or results[name]
+                    or not target or not results.get(target)
+                    or row.get('target_result', {}).get('status') != 'resolved'
+                    or not sources.get(name)
+                    or row.get('url') != sources.get(name)
+                    or name in current and current[name]['是否对外'] != '是'):
+                continue
+            document_aliases[name] = target
+        # A real docs/wheel lag is deferred without altering existing records.
+        deferred = {name for name in doc_names if not results[name] and name not in document_aliases}
+        inserted = {name for name in additions if results[name] or name in document_aliases}
+        promotions = {name for name in doc_names if results[name] and name in current
+                      and current[name]['是否对外'] != '是'}
+        doc_to_row = {name: name if name in current else (match_api_name(name, public) or name)
+                      for name in doc_names if results[name] or name in document_aliases}
+        changes = {name: '文档删除，待下线' if results[canonical(name)] else 'API删除，待下线'
+                   for name in removals}
+        for name, row_name in doc_to_row.items():
+            if name in document_aliases:
+                changes[row_name] = WHEEL_MISSING
+            elif row_name in current and current[row_name]['是否支持'] in REMOVAL_MARKERS:
+                changes[row_name] = '未提供'
         wheel_to_row = {canonical(name): name for name in public}
         wheel_to_row.update(doc_to_row)
         aliases, inherited = alias_updates(report, wheel_to_row, results, current)
+        deferred_rows = {name if name in current else match_api_name(name, public) for name in deferred}
+        aliases = {name: target for name, target in aliases.items() if name not in deferred_rows}
+        for name, target in document_aliases.items():
+            target_row = doc_to_row.get(target) or match_api_name(target, public)
+            if target_row is None:
+                raise ValueError(f'{name}: verified document target has no registered API row')
+            # The explicit declaration link is evidence that this target still
+            # has documentation even when it has no separate inventory key.
+            changes.pop(target_row, None)
+            if target_row in current and current[target_row]['是否支持'] in REMOVAL_MARKERS:
+                changes[target_row] = '未提供'
+            aliases[doc_to_row[name]] = aliases.get(target_row) or target_row
         ready = {row_name for name, row_name in doc_to_row.items() if results[name]
                  and (row_name in inserted or row_name in promotions
                       or current.get(row_name, {}).get('是否支持') in REMOVAL_MARKERS
@@ -456,10 +495,14 @@ def refresh(basic_information, database=None, new_apis=None, *, root=ROOT,
         first_version = read_document_version(work) if inserted and FIRST_SEEN_COLUMN in state[0] else None
         handoff = publish(database, state, inserted, changes, output, first_version=first_version,
                           promotions=promotions, aliases=aliases, ready=ready, inherited=inherited,
-                          added_apis=added_apis)
+                           added_apis=added_apis, deferred=deferred | {n for n in deferred_rows if n},
+                           deferred_output=work / 'deferred-apis.json',
+                           document_alias_names={doc_to_row[n] for n in document_aliases})
         recovery.complete(results)
     return {'status': 'DATABASE_REFRESHED', 'documented': len(doc_names), 'checked': len(required),
             'added': len(inserted), 'deferred_new': len(additions - inserted), 'promoted': len(promotions),
+            'documented_aliases': len(document_aliases), 'deferred_existing': len(deferred & set(current)),
+            'wheel_missing': len(document_aliases),
             'aliases': sum(target is not None for target in aliases.values()),
             'api_deleted': sum(value == 'API删除，待下线' for value in changes.values()),
             'documentation_deleted': sum(value == '文档删除，待下线' for value in changes.values()),

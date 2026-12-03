@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ class BatchWheelTests(unittest.TestCase):
         self.base = self.root/'initial'/'torch_npu-2.0-py3-none-any.whl'
         self.base.parent.mkdir()
         self.wheel(self.base, 'original')
+        self.basic = basic
         self.initial = state.publish(self.path, basic, {'torch_npu_wheel': str(self.base)}, {}, root=self.root)
 
     def wheel(self, path, content, package='torch_npu'):
@@ -36,6 +38,7 @@ class BatchWheelTests(unittest.TestCase):
         self.wheel(builds, 'first')
         first = task_wheel(self.path, builds, root=self.root)
         self.assertEqual(first.read_bytes(), builds.read_bytes())
+        self.assertEqual(first.parent.parent, self.root/'data/wheels/builds/test')
         self.wheel(builds, 'second')
         second = task_wheel(self.path, builds, root=self.root)
         self.assertNotEqual(first, second)
@@ -59,3 +62,48 @@ class BatchWheelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Expected a torch-npu wheel'):
             task_wheel(self.path,wrong,root=self.root)
         self.assertEqual(json.loads(self.path.read_text()),self.initial)
+
+    def test_retiring_one_batch_keeps_other_builds_and_initial_wheel(self):
+        other = self.root/'data/run_data/other/basic_information.json'
+        (other.parent/'log').mkdir(parents=True)
+        state.write_json(other, self.initial)
+        build = self.root/self.base.name
+        self.wheel(build, 'first')
+        first = task_wheel(self.path, build, root=self.root)
+        shared_content = task_wheel(other, build, root=self.root)
+        self.wheel(build, 'second')
+        second = task_wheel(self.path, build, root=self.root)
+        for _ in range(2):
+            task_wheel(self.path, root=self.root, clean=True)
+        self.assertFalse(first.exists())
+        self.assertFalse(second.parent.parent.exists())
+        self.assertTrue(shared_content.is_file())
+        self.assertEqual(task_wheel(other, root=self.root), shared_content)
+        self.assertEqual(task_wheel(self.path, root=self.root), self.base)
+
+    def test_fresh_run_with_same_id_selects_its_own_wheel(self):
+        build = self.root/self.base.name
+        self.wheel(build, 'previous run')
+        previous = task_wheel(self.path, build, root=self.root)
+        task_wheel(self.path, root=self.root, clean=True)
+        shutil.rmtree(self.path.parent)
+
+        (self.path.parent/'log').mkdir(parents=True)
+        state.publish(self.path, self.basic, {'torch_npu_wheel': str(self.base)}, {}, root=self.root)
+        self.assertFalse(previous.exists())
+        self.assertEqual(task_wheel(self.path, root=self.root), self.base)
+
+        self.wheel(build, 'new run')
+        current = task_wheel(self.path, build, root=self.root)
+        self.assertNotEqual(current, previous)
+        self.assertEqual(task_wheel(self.path, root=self.root), current)
+
+    def test_old_batch_archive_is_still_verified(self):
+        old = self.path.parent/'wheels'/state.sha256(self.base)/self.base.name
+        old.parent.mkdir(parents=True)
+        old.write_bytes(self.base.read_bytes())
+        state.write_json(self.path, dict(self.initial, **{FIELD: str(old.relative_to(self.root))}))
+        self.assertEqual(task_wheel(self.path, root=self.root), old)
+        old.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            task_wheel(self.path, root=self.root)

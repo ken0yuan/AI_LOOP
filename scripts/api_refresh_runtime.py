@@ -207,7 +207,8 @@ class RefreshRecovery:
         self.checkpoint = self.work / 'checkpoint.json'
         crawler = self.scripts / 'extract_docs_inventory.py'
         self.document_identity = {'source': source,
-                                  'crawler': file_hash(crawler) if crawler.is_file() else None}
+                                  'crawler': file_hash(crawler) if crawler.is_file() else None,
+                                  'contract': 'direct-first-document-target-v2'}
         self.saved = {}
 
     def __enter__(self):
@@ -233,12 +234,20 @@ class RefreshRecovery:
                     not all(isinstance(n, str) and n for n in names) or len(names) != len(set(names))):
                 raise ValueError('Invalid saved document names; refusing an inaccurate refresh')
             self.saved = previous
+            atomic_text(self.work / 'document-targets.json',
+                        json.dumps(previous.get('document_sources', {}), ensure_ascii=False) + '\n')
             print(f'Resume refresh: reusing {len(names)} documented APIs', flush=True)
             return set(names)
         names = extract()
         if not isinstance(names, set) or not names:
             raise ValueError('Expected a non-empty extracted API name set')
+        document = self.work / 'docs-api.json'
+        sources = json.loads(document.read_text(encoding='utf-8')).get('_sources', {}) if document.is_file() else {}
+        if not isinstance(sources, dict) or not set(sources) <= names or not all(isinstance(v, str) for v in sources.values()):
+            raise ValueError('Invalid document target map')
+        atomic_text(self.work / 'document-targets.json', json.dumps(sources, ensure_ascii=False) + '\n')
         self.saved = {'document_identity': self.document_identity, 'documented_apis': sorted(names),
+                      'document_sources': sources,
                       'checked': {}, 'missing': {}, 'completed': False}
         self._save()
         return names
@@ -262,7 +271,10 @@ class RefreshRecovery:
             return {}
         identity = target_packages(self.python)
         scanner = self.scripts / 'scan_documented_apis.py'
-        wheel_identity = {'installed': identity, 'scanner': file_hash(scanner)}
+        targets = self.work / 'document-targets.json'
+        wheel_identity = {'installed': identity, 'scanner': file_hash(scanner),
+                          'document_targets': file_hash(targets) if targets.is_file() else None,
+                          'contract': 'direct-first-document-target-v2'}
         if self.saved.get('wheel_identity') != wheel_identity:
             self.saved.update(wheel_identity=wheel_identity, checked={}, missing={})
             self._save()
@@ -301,6 +313,8 @@ class RefreshRecovery:
                 for row in error.report['rows']:
                     if row['status'] in error.exists:
                         checked[row['name']] = True
+                    elif row['status'] == 'documented_alias':
+                        checked[row['name']] = False
                     elif row['status'] == 'unresolved' and row.get('error_type') == 'AttributeError':
                         checked[row['name']] = False
                     elif row['status'] == 'missing_dependency' and row.get('missing_module'):

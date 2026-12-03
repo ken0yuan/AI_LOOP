@@ -174,12 +174,17 @@ def audit(inventory, output, discovered=None):
                 group = identities.setdefault(id(obj), {'object': obj, 'names': []})
                 assert group['object'] is obj
                 group['names'].append(record['name'])
-        if row['status'] == 'unresolved':
+        if row['status'] == 'unresolved' and row.get('error_type') == 'AttributeError':
+            row.update(original_exists=False, original_wheel_status='API删除，待下线')
             anchor = unquote(urldefrag(record['url'])[1])
             if anchor != record['name'] and anchor.startswith('torch.') and all(p.isidentifier() for p in anchor.split('.')):
                 mapped = resolver.resolve(anchor, record['role'])
+                row.update(documented_target=anchor, target_result=mapped)
                 if mapped['status'] == 'resolved':
-                    row.update(status='documented_alias', documented_target=anchor, target_result=mapped)
+                    row['status'] = 'documented_alias'
+                elif mapped['status'] == 'missing_dependency':
+                    row.update(status='missing_dependency', missing_module=mapped.get('missing_module'),
+                               message=mapped.get('message'), error_type=mapped.get('error_type'))
         if discovered_names is not None:
             row['independently_discovered'] = record['name'] in discovered_names
         rows.append(row)

@@ -59,11 +59,13 @@ class InventoryExtractionTests(unittest.TestCase):
             crawler.main()
         return sleep
 
-    def test_only_inventory_is_requested_and_metadata_maps_are_empty(self):
+    def test_only_inventory_is_requested_and_complete_targets_are_retained(self):
         self.invoke()
         self.assertEqual(self.calls, ['https://docs.pytorch.org/docs/main/objects.inv'])
         self.assertEqual(json.loads(self.output.read_text()),
-                         {'torch': ['a', 'b'], '_signatures': {}, '_sources': {}})
+                         {'torch': ['a', 'b'], '_signatures': {}, '_sources': {
+                             'torch.a': 'https://docs.pytorch.org/docs/main/generated/torch.a.html#torch.a',
+                             'torch.b': 'https://docs.pytorch.org/docs/main/generated/torch.b.html#torch.b'}})
 
     def test_all_api_roles_private_names_and_directory_links_are_retained(self):
         self.data = inventory([
@@ -97,6 +99,8 @@ class InventoryExtractionTests(unittest.TestCase):
         ])
         self.invoke()
         self.assertEqual(json.loads(self.output.read_text())['torch'], ['a', 'alias'])
+        self.assertEqual(json.loads(self.output.read_text())['_sources']['torch.alias'],
+                         'https://docs.pytorch.org/docs/main/generated/torch.a.html#torch.a')
 
     def test_repeated_extraction_has_identical_json(self):
         self.invoke()

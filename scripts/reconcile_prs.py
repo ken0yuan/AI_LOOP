@@ -17,7 +17,7 @@ from preparation_state import locked, write_json, relative_path
 from pr_tracking import file_lock, load_index, receipt_url
 from prepare_development_branch import read_object
 from branch_mapping import grouped_mapping
-from refresh_api_support_db import NIGHTLY_TABLE
+from refresh_api_support_db import NIGHTLY_TABLE, OFFLINE_STATES
 
 ROOT = Path(__file__).resolve().parents[1]
 STRATEGIES = {'补充testcase': '补充testcase', '待适配': '待适配', '支持': '已支持'}
@@ -237,7 +237,7 @@ def finish_merged(database, mapping_path, record_path, record, remote):
             row = next(row for row in rows.values() if row['API名称'] == name)
             if row['是否对外'] != '是':
                 continue
-            if status == '支持' and row['是否支持'] != 'API删除，待下线':
+            if status == '支持' and row['是否支持'] not in OFFLINE_STATES:
                 conn.execute(f'UPDATE "{table}" SET "适配策略"=?,"是否支持"=?,"分类待审核"=? WHERE "API名称"=?',
                              (STRATEGIES[status], '支持', '否', name))
             else:
