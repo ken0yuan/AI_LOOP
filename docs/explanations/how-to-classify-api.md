@@ -2,7 +2,7 @@
 
 We use three levels of API classification: category, submodule, and scenario. Each API passes through three sequential decisions, using the definitions at each level.
 
-First, we gathered the classification for APIs from [2.14 API data](./2.14API数据.xlsx). The 9,135 labeled APIs were divided into approximately 90% training data and 10% testing data, producing 8,221 training records and 914 test records.
+First, we gathered the classification for APIs from [2.14 API data](../2.14API数据.xlsx). The 9,135 labeled APIs were divided into approximately 90% training data and 10% testing data, producing 8,221 training records and 914 test records.
 
 The split was stratified by the complete classification path. The training set covers all 34 submodules and 176 classification paths. Rare paths, including those represented by a single API, were retained in training. The test set covers 116 classification paths.
 
@@ -22,7 +22,7 @@ AI can propose a new scenario when the existing module fits but its scenarios ca
 
 New-label proposals and short reasons are stored in shared `data/api-classification/classification-evidence.jsonl`, so later runs can retrieve the reasons when adaptation is scheduled. Candidate definitions are reused across runs. Shared reference definitions are updated only after human review; the classification run does not edit them directly.
 
-The current database-refresh, representative-selection, missing-field completion, and preliminary adaptation-category rules are maintained in [Step 2.1](../steps/step2.1-api_prepare.md), with a [workflow explanation](step2.1-api-refresh-and-completion.md). Only missing business fields on representative rows are completed; alias rows are not filled. Historical dataset construction and evaluation results below remain as recorded.
+The current database-refresh, representative-selection, missing-field completion, and preliminary adaptation-category rules are maintained in [Step 2.1](../../steps/step2.1-api_prepare.md). Only missing business fields on representative rows are completed; alias rows are not filled. Historical dataset construction and evaluation results below remain as recorded.
 
 We evaluated the initial frozen rules through blind tests. Evaluators received the rules, API names, and documentation evidence, with the test labels withheld.
 

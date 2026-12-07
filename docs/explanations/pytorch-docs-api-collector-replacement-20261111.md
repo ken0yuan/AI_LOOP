@@ -2,9 +2,9 @@
 
 当前采用只读 objects.inv 的采集方式，不再读取三千多个 API 正文页面。
 
-- [服务器原有旧脚本](../scripts/pytorch_api_diff/extract_docs_crawl.py)：保留原位作为旧方案对照。
-- [当前采集器](../scripts/extract_docs_inventory.py)：共 131 行，Step 2.1 通过刷新入口调用。
-- [索引提取测试](../tests/test_extract_docs_inventory.py)：验证索引范围、名称、请求次数、失败保护和版本捕获。
+- [服务器原有旧脚本](../../scripts/pytorch_api_diff/extract_docs_crawl.py)：保留原位作为旧方案对照。
+- [当前采集器](../../scripts/extract_docs_inventory.py)：共 131 行，Step 2.1 通过刷新入口调用。
+- [索引提取测试](../../tests/test_extract_docs_inventory.py)：验证索引范围、名称、请求次数、失败保护和版本捕获。
 
 ## 新旧方案区别
 

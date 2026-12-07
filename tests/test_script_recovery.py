@@ -265,6 +265,9 @@ class OfflineIntegrationTests(unittest.TestCase):
         self.defaults = self.root / 'requirements-default.txt'; self.defaults.write_text('# existing defaults\n')
         (self.run / 'requirements.txt').write_text('# task inputs\n')
         self.database = self.root / 'data/api-support.sqlite3'
+        source_version = self.root / 'data/source_code/pytorch/version.txt'
+        source_version.parent.mkdir(parents=True)
+        source_version.write_text('2.16.0a0\n', encoding='utf-8')
         with sqlite3.connect(self.database) as db:
             db.execute('CREATE TABLE "API支持数据" ("API名称" TEXT PRIMARY KEY,"是否支持" TEXT,"API适配分类" TEXT,"是否对外" TEXT,"分类待审核" TEXT)')
             db.execute('INSERT INTO "API支持数据" VALUES (?,?,?,?,?)', ('torch.gone','支持','框架类API','是','否'))

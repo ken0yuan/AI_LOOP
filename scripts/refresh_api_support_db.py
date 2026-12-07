@@ -419,6 +419,9 @@ def refresh(basic_information, database=None, new_apis=None, *, root=ROOT,
         raise ValueError('new-apis output must differ from the actual added API list')
     scripts = root / 'scripts'
     with RefreshRecovery(basic_information, scripts, python, root, timeout, MAIN) as recovery:
+        from api_version_snapshot import check_version
+        source = resolve(basic.get('pytorch_source') or 'data/source_code/pytorch', root)
+        version_snapshot = check_version(database, source / 'version.txt')
         work = recovery.work
         doc_names = recovery.documents(lambda: extractor(work) if extractor else collect_main_apis(scripts, work))
         if not isinstance(doc_names, set) or not doc_names:
@@ -499,7 +502,8 @@ def refresh(basic_information, database=None, new_apis=None, *, root=ROOT,
                            deferred_output=work / 'deferred-apis.json',
                            document_alias_names={doc_to_row[n] for n in document_aliases})
         recovery.complete(results)
-    return {'status': 'DATABASE_REFRESHED', 'documented': len(doc_names), 'checked': len(required),
+    return {'status': 'DATABASE_REFRESHED', 'version_snapshot': version_snapshot,
+            'documented': len(doc_names), 'checked': len(required),
             'added': len(inserted), 'deferred_new': len(additions - inserted), 'promoted': len(promotions),
             'documented_aliases': len(document_aliases), 'deferred_existing': len(deferred & set(current)),
             'wheel_missing': len(document_aliases),

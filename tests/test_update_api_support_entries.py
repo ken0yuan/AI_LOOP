@@ -65,15 +65,23 @@ class CompleteEntriesTests(unittest.TestCase):
         final.update({'分类': 'Core', '细分模块': 'fixture-module', '细分场景': 'fixture-scenario'})
         return final
 
-    def reason(self, name='torch.new_api'):
-        return {'api': name, 'category_reason': 'Manages framework runtime state.',
-                'module_reason': 'Owns fixture device lifecycle.', 'scenario_reason': 'Queries fixture device status.'}
+    def reason(self, name='torch.new_api', adaptation=None):
+        result = {'api': name, 'category_reason': 'Manages framework runtime state.',
+                  'module_reason': 'Owns fixture device lifecycle.', 'scenario_reason': 'Queries fixture device status.'}
+        if adaptation is not None:
+            result['adaptation'] = adaptation
+        return result
 
-    def write(self, fields, names=None, reasons=True):
+    def documented_type(self, category):
+        return {'category': category, 'doc_url': 'https://docs.pytorch.org/docs/main/generated/torch.Event.html',
+                'assertion': 'Check the documented output or state change from the public API.'}
+
+    def write(self, fields, names=None, reasons=True, adaptation=None):
         self.names.write_text(json.dumps(names if names is not None else [f['API名称'] for f in fields]), encoding='utf-8')
         self.entries.write_text(''.join(json.dumps(f, ensure_ascii=False) + '\n' for f in fields), encoding='utf-8')
         if reasons:
-            update.save_reasons([self.reason(f['API名称']) for f in fields], basic_information=self.basic, root=self.root)
+            records = [self.reason(f['API名称'], adaptation) for f in fields]
+            update.save_reasons(records, basic_information=self.basic, root=self.root)
 
     def run_complete(self):
         return update.complete(self.basic, root=self.root)
@@ -109,7 +117,7 @@ class CompleteEntriesTests(unittest.TestCase):
         with self.connection() as conn:
             conn.execute('DELETE FROM "API支持数据"')
         refresh.publish(self.database, refresh.database_snapshot(self.database), {'torch.new_api'}, {}, self.names)
-        self.write([fields])
+        self.write([fields], adaptation=self.documented_type(fields['API适配分类']))
         self.run_complete()
         self.assertEqual(self.rows()['torch.new_api'], fields)
 
@@ -122,24 +130,19 @@ class CompleteEntriesTests(unittest.TestCase):
         self.assertNotIn('skipped_apis', result)
         self.assertEqual(self.rows()['torch.new_api'], fields)
 
-    def test_missing_type_requires_both_category_and_module_to_be_basic_compute(self):
-        fields = self.fields(existing={'API适配分类': None})
-        fields['分类'] = '基础计算'
-        fields['细分模块'] = '基础计算'
-        fields['API适配分类'] = '框架类API'
-        self.write([fields])
-        self.run_complete()
-        self.assertEqual(self.rows()['torch.new_api']['API适配分类'], '算子类API')
-
-    def test_only_one_basic_compute_label_still_maps_to_framework(self):
-        for name, category, module in [('torch.first', '基础计算', '神经网络'),
-                                        ('torch.second', 'Core', '基础计算')]:
-            with self.subTest(category=category, module=module):
+    def test_adaptation_category_follows_evidence_instead_of_three_level_labels(self):
+        scenarios = [
+            ('torch.basic', '基础计算', '基础计算', '框架类API'),
+            ('torch.network', '基础计算', '神经网络', '算子类API'),
+            ('torch.core', 'Core', '基础计算', '算子类API'),
+        ]
+        for name, category, module, adaptation_type in scenarios:
+            with self.subTest(api=name):
                 fields = self.fields(name, existing={'API适配分类': None})
-                fields.update({'分类':category, '细分模块':module, 'API适配分类':'算子类API'})
-                self.write([fields])
+                fields.update({'分类': category, '细分模块': module, 'API适配分类': adaptation_type})
+                self.write([fields], adaptation=self.documented_type(adaptation_type))
                 self.run_complete()
-                self.assertEqual(self.rows()[name]['API适配分类'], '框架类API')
+                self.assertEqual(self.rows()[name]['API适配分类'], adaptation_type)
 
     def test_existing_adaptation_type_is_preserved_under_new_initial_rule(self):
         fields = self.fields(existing={'分类':'基础计算', '细分模块':'基础计算',
@@ -149,15 +152,24 @@ class CompleteEntriesTests(unittest.TestCase):
         self.run_complete()
         self.assertEqual(self.rows()['torch.new_api']['API适配分类'], '框架类API')
 
-    def test_missing_type_with_existing_category_needs_no_document_explanation(self):
-        fields = self.fields(existing={'API适配分类': None})
+    def test_missing_adaptation_evidence_preserves_existing_row_and_input(self):
+        fields = self.fields(existing={'API适配分类': None, '分类': 'Core',
+                                       '细分模块': 'fixture-module', '细分场景': 'fixture-scenario'})
+        fields['API适配分类'] = '框架类API'
         self.write([fields])
-        self.run_complete()
-        with self.connection() as conn:
-            conn.execute('UPDATE "API支持数据" SET "API适配分类"=NULL, "分类待审核"=?', ('否',))
-        self.evidence.unlink()
-        self.run_complete()
-        self.assertEqual(self.rows()['torch.new_api']['API适配分类'], '框架类API')
+        original = self.rows()
+        with self.assertRaisesRegex(ValueError, 'API适配分类 needs documented evidence'):
+            self.run_complete()
+        self.assertEqual(self.rows(), original)
+        self.assertTrue(self.entries.exists())
+
+    def test_missing_adaptation_category_can_be_marked_pending_with_a_reason(self):
+        fields = self.fields(existing={'API适配分类': None, '分类': 'Core',
+                                       '细分模块': 'fixture-module', '细分场景': 'fixture-scenario'})
+        self.write([fields], adaptation={'pending_reason': '找不到可验证的公开用法。'})
+        result = self.run_complete()
+        self.assertEqual(result['pending_adaptation'], ['torch.new_api'])
+        self.assertIsNone(self.rows()['torch.new_api']['API适配分类'])
         self.assertEqual(self.rows()['torch.new_api']['分类待审核'], '是')
 
     def test_partial_classification_keeps_parent_labels_and_marks_new_value_for_review(self):

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from urllib.parse import urlsplit
 
 from refresh_api_support_db import ROOT, BUSINESS_COLUMNS, OFFLINE_STATES, has_value as text, read_json, require_nightly, resolve, stage_output
 
@@ -17,7 +18,8 @@ DEFAULTS = {'是否支持': '未提供', 'API等级': 'L2',
 CLASSIFICATION = ('分类', '细分模块', '细分场景')
 STAGES = ('category', 'module', 'scenario')
 REASONS = ('category_reason', 'module_reason', 'scenario_reason')
-TYPES = {'框架类API', '算子类API', '分布式类API', '图模式类API', '专项适配API'}
+INITIAL_TYPES = {'框架类API', '算子类API', '分布式类API', '图模式类API'}
+TYPES = INITIAL_TYPES | {'专项适配API'}
 PLACEHOLDERS = {'未知', '待分类', '待确定', '待补充', '待审核', 'null', 'none'}
 
 
@@ -51,6 +53,20 @@ def definition_key(record):
     return record['level'], tuple(record['parent']), record['name']
 
 
+def validate_adaptation_evidence(evidence, name):
+    require(isinstance(evidence, dict), f'{name}: API适配分类 needs documented evidence')
+    if set(evidence) == {'pending_reason'}:
+        require(text(evidence['pending_reason']), f'{name}: explain why API适配分类 is pending')
+        return
+    require(set(evidence) == {'category', 'doc_url', 'assertion'}
+            and text(evidence['category']) and evidence['category'] in INITIAL_TYPES
+            and text(evidence['doc_url']) and text(evidence['assertion']),
+            f'{name}: API适配分类 needs a category, official PyTorch URL, and observable assertion')
+    document = urlsplit(evidence['doc_url'])
+    require(document.scheme == 'https' and document.netloc in {'docs.pytorch.org', 'pytorch.org'}
+            and document.path.startswith('/docs/'), f'{name}: use an official PyTorch documentation URL')
+
+
 def classification_evidence(path):
     """Read unique API reasons and unique definition records from one shared file."""
     result, definitions = {}, {}
@@ -61,13 +77,18 @@ def classification_evidence(path):
             definitions[key] = record
             continue
         required = {'api', *REASONS}
-        require(isinstance(record, dict) and required <= set(record)
-                and set(record) <= required | {'new_label_reasons'}, 'Invalid shared classification reason fields')
+        require(isinstance(record, dict) and set(record) <= required | {'new_label_reasons', 'adaptation'}
+                and (required <= set(record) or set(record) == {'api', 'adaptation'}),
+                'Invalid shared classification reason fields')
         require(text(record['api']), 'Shared reason needs an exact API name')
         require(record['api'] not in result, f'Duplicate shared explanation: {record["api"]}')
         for field in REASONS:
+            if field not in record:
+                continue
             require(text(record[field]) and len(record[field]) <= 100,
                     f'{record["api"]}: {field} must be a short reason, at most 100 characters')
+        if 'adaptation' in record:
+            validate_adaptation_evidence(record['adaptation'], record['api'])
         new = record.get('new_label_reasons', {})
         require(isinstance(new, dict) and set(new) <= set(STAGES)
                 and all(text(reason) and len(reason) <= 160 for reason in new.values()),
@@ -113,7 +134,14 @@ def save_evidence(records, definitions, *, basic_information, root=ROOT):
         keys = [definition_key(record) for record in definitions]
         require(len(keys) == len(set(keys)), 'Duplicate definition in updates')
         path.parent.mkdir(parents=True, exist_ok=True)
-        existing.update({record['api']: record for record in records})
+        for record in records:
+            name = record['api']
+            old = existing.get(name, {})
+            if set(record) == {'api', 'adaptation'}:
+                record = {**old, **record}
+            elif 'adaptation' in old and 'adaptation' not in record:
+                record = {**record, 'adaptation': old['adaptation']}
+            existing[name] = record
         existing_definitions.update(zip(keys, definitions))
         combined = [existing_definitions[k] for k in sorted(existing_definitions)] + [existing[n] for n in sorted(existing)]
         content = ''.join(json.dumps(record, ensure_ascii=False) + '\n' for record in combined).encode('utf-8')
@@ -128,16 +156,11 @@ def save_evidence(records, definitions, *, basic_information, root=ROOT):
             temporary.unlink(missing_ok=True)
 
 
-def initial_adaptation_type(fields):
-    return ('算子类API' if fields['分类'] == '基础计算' and fields['细分模块'] == '基础计算'
-            else '框架类API')
-
-
 def validate_fields(fields, original):
     name = original['API名称']
     require(isinstance(fields, dict) and set(fields) == set(COLUMNS),
             f'{name}: entry must contain exactly the eleven database columns')
-    require(all(text(v) for v in fields.values()), f'{name}: empty database field')
+    require(all(text(v) for c, v in fields.items() if c != 'API适配分类'), f'{name}: empty database field')
     require(fields['API名称'] == name, f'{name}: primary key cannot change')
     classification_added = any(not text(original[c]) for c in (*CLASSIFICATION, 'API适配分类'))
     for column in COLUMNS[1:]:
@@ -152,10 +175,9 @@ def validate_fields(fields, original):
         expected = old if text(old) else default
         require(fields[column] == expected, f'{name}: preserve {column}; missing default is {default}')
     require(fields['是否对外'] == '是', f'{name}: only public APIs belong to this step')
-    require(fields['API适配分类'] in TYPES, f'{name}: invalid API适配分类')
-    if not text(original['API适配分类']):
-        expected = initial_adaptation_type(fields)
-        require(fields['API适配分类'] == expected, f'{name}: API适配分类 must follow 分类 and 细分模块')
+    category = fields['API适配分类']
+    allowed = TYPES if text(original['API适配分类']) else INITIAL_TYPES | {None}
+    require((category is None or isinstance(category, str)) and category in allowed, f'{name}: invalid API适配分类')
     for column in CLASSIFICATION:
         require(fields[column].strip().lower() not in PLACEHOLDERS, f'{name}: placeholder in {column}')
     for column in ('本地是否适配', '分类待审核'):
@@ -233,6 +255,7 @@ def complete(basic_information, database=None, new_apis=None, entries=None, *, r
         require(set(COLUMNS) <= columns <= set(COLUMNS) | {'api首次出现版本', 'API真正名字'},
                 'Expected eleven business columns and optional version/representative columns')
         updated = 0
+        pending_adaptation = []
         for name in names:
             row = conn.execute('SELECT * FROM "API支持数据" WHERE "API名称"=?', (name,)).fetchone()
             require(row is not None, f'{name}: not registered by refresh')
@@ -246,13 +269,20 @@ def complete(basic_information, database=None, new_apis=None, entries=None, *, r
                 if not text(fields[column]):
                     fields[column] = default
             if not text(original['API适配分类']):
-                fields['API适配分类'] = initial_adaptation_type(fields)
+                if fields['API适配分类'] == '':
+                    fields['API适配分类'] = None
+                evidence = reasons.get(name, {}).get('adaptation')
+                validate_adaptation_evidence(evidence, name)
+                require(fields['API适配分类'] == evidence.get('category'),
+                        f'{name}: API适配分类 must match its recorded evidence')
+                if fields['API适配分类'] is None:
+                    pending_adaptation.append(name)
             classification_added = any(not text(original[c]) for c in (*CLASSIFICATION, 'API适配分类'))
             if classification_added and (name not in by_name or not text(fields['分类待审核'])):
                 fields['分类待审核'] = '是'
             validate_fields(fields, original)
             if any(not text(original[c]) for c in CLASSIFICATION):
-                require(name in reasons, f'{name}: shared three-level reasons required')
+                require(set(REASONS) <= reasons.get(name, {}).keys(), f'{name}: shared three-level reasons required')
                 validate_new_labels(fields, reasons[name], proposals, root)
             changed = [c for c in COLUMNS[1:] if fields[c] != original[c]]
             if changed:
@@ -270,7 +300,8 @@ def complete(basic_information, database=None, new_apis=None, entries=None, *, r
         conn.close()
     entries_path.unlink(missing_ok=True)
     return {'status': 'API_ENTRIES_READY', 'completed': len(names), 'updated': updated,
-            'reused': len(names) - updated, 'database': str(database), 'classification': str(evidence_path)}
+            'reused': len(names) - updated, 'pending_adaptation': pending_adaptation,
+            'database': str(database), 'classification': str(evidence_path)}
 
 
 def main():

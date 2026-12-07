@@ -4,7 +4,7 @@
 
 已将改写后的 api-adaptation Step 2 和 Step 3 同步至 .2.2。Step 2 从原失败断言沿调用链定位根因，写清要改哪个符号、依据是什么；Step 3 在实际加载修复的构建上重跑原断言，再验证共享路径。沿用原有策略分流、CANN 依赖交回、失败续跑和发布约定。
 
-已备份整个 skill，并用未合并的 !49738 实操撤回：关闭 PR 和 issue #6129，删除 fork 与服务器本地开发分支、本批 run_data、1 条 PR 跟踪记录和 2 条分支映射。操作步骤已归档。[撤回说明](../references/withdraw-pr-and-run.md)
+已备份整个 skill，并用未合并的 !49738 实操撤回：关闭 PR 和 issue #6129，删除 fork 与服务器本地开发分支、本批 run_data、1 条 PR 跟踪记录和 2 条分支映射。操作步骤已归档。[撤回说明](../../references/withdraw-pr-and-run.md)
 
 ## 2. 两个卷积权重布局 API 的处置
 

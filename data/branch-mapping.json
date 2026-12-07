@@ -2,10 +2,12 @@
   "nightly": {
     "adapt-torch.nn.utils.convert_conv2d_weight_memory_format": "adapt-nightly-set-ffc3ea3558f8",
     "adapt-torch.nn.utils.convert_conv3d_weight_memory_format": "adapt-nightly-set-ffc3ea3558f8",
-    "adapt-torch.Event.from_ipc_handle": "adapt-nightly-set-00637ce62bbb",
-    "adapt-torch.Event.ipc_handle": "adapt-nightly-set-00637ce62bbb",
-    "adapt-torch.cuda.execute_on_streams": "adapt-nightly-set-00637ce62bbb",
-    "adapt-torch.distributed.fsdp.sharded_grad_scaler.ShardedGradScaler.scale": "adapt-nightly-set-00637ce62bbb"
+    "adapt-torch.Event.from_ipc_handle": "adapt-nightly-set-090ad7506212",
+    "adapt-torch.Event.ipc_handle": "adapt-nightly-set-090ad7506212",
+    "adapt-torch.cuda.execute_on_streams": "adapt-nightly-set-090ad7506212",
+    "adapt-torch.cuda.memory.MemPool.from_py_allocator": "adapt-nightly-set-090ad7506212",
+    "adapt-torch.distributed.fsdp.sharded_grad_scaler.ShardedGradScaler.scale": "adapt-nightly-set-090ad7506212",
+    "adapt-torch.nn.attention.enable_cudnn_sdp_python": "adapt-nightly-set-090ad7506212"
   },
   "2.15": {
     "adapt-torch.nn.functional.scaled_addmm": "adapt-2.15-set-8d7d2d7d09d5",

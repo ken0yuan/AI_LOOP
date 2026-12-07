@@ -48,7 +48,7 @@ class RefreshTests(unittest.TestCase):
         self.scripts = self.root / 'scripts'
         self.scripts.mkdir()
         source = Path(refresh.__file__).resolve().parent
-        for name in ['refresh_api_support_db.py', 'api_refresh_runtime.py', 'api_first_seen.py',
+        for name in ['refresh_api_support_db.py', 'api_refresh_runtime.py', 'api_first_seen.py', 'api_version_snapshot.py',
                      'scan_documented_apis.py', 'extract_docs_inventory.py']:
             shutil.copyfile(source / name, self.scripts / name)
         self.venv = self.root / 'data/venv/python-3.11.17'
@@ -69,6 +69,9 @@ class RefreshTests(unittest.TestCase):
         self.basic = self.task / 'basic_information.json'
         self.basic.write_text(json.dumps({'venv': 'data/venv/python-3.11.17', 'api_names': ['torch.new_api']}))
         self.database = self.root / 'data/api-support.sqlite3'
+        source_version = self.root / 'data/source_code/pytorch/version.txt'
+        source_version.parent.mkdir(parents=True)
+        source_version.write_text('2.16.0a0\n', encoding='utf-8')
         with sqlite3.connect(self.database) as conn:
             conn.execute(SCHEMA)
         self.output = self.task / 'api-refresh/new-apis.json'
@@ -135,6 +138,25 @@ class RefreshTests(unittest.TestCase):
             return set(docs)
         return refresh.refresh(self.basic, self.database, root=self.root,
                                extractor=extract, checker=self.checker)
+
+    def test_version_switch_snapshots_before_refresh_and_continues_current_task(self):
+        self.insert('torch.stay')
+        self.insert('torch.docgone')
+        with sqlite3.connect(self.database) as conn:
+            conn.execute('ALTER TABLE "API支持数据" ADD COLUMN "api首次出现版本" TEXT')
+            conn.execute('UPDATE "API支持数据" SET "api首次出现版本"=\'2.16\'')
+        state = self.database.parent / 'api-version-state.json'
+        state.write_text(json.dumps({'version': '2.16.0a0'}), encoding='utf-8')
+        (self.root / 'data/source_code/pytorch/version.txt').write_text('2.17.0a0\n', encoding='utf-8')
+        result = self.run_refresh({'torch.stay'})
+        self.assertEqual(result['status'], 'DATABASE_REFRESHED')
+        self.assertEqual(result['version_snapshot']['rows'], 2)
+        self.assertTrue(result['version_snapshot']['created'])
+        self.assertTrue(self.checked)
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(self.rows()['torch.docgone']['是否支持'], '文档删除，待下线')
+        with sqlite3.connect(self.database) as conn:
+            self.assertEqual(conn.execute('SELECT "是否支持" FROM "API支持数据_2.16" WHERE "API名称"=\'torch.docgone\'').fetchone()[0], '支持')
 
     def test_document_alias_is_added_with_api_deleted_state_and_no_task(self):
         self.insert('torch.stay')

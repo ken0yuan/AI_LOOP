@@ -79,7 +79,7 @@ API 适配 PR 在“问题与目标”中写明 PyTorch nightly 或固定版本�
 | Step 0 的 venv（相对 AI_LOOP 根目录） | API 适配 PR 填写模板 |
 |---|---|
 | `data/venv/python-<Python版本>/` | [nightly 模板](../templates/api-adaptation-pr-template.md)，说明本次 nightly 构建验证了哪些 API |
-| `data/venv/torch-<torch版本>/python-<Python版本>/` | [固定版本模板](../templates/api-adaptation-fixed-pr-template.md)，写明目标主次版本、该版本专属 issue 和验证结论。[填写示例：PyTorch 2.15 flex_attention](../example/pr-flex-attention-2.15.md) |
+| `data/venv/torch-<torch版本>/python-<Python版本>/` | [固定版本模板](../templates/api-adaptation-fixed-pr-template.md)，写明目标主次版本、该版本专属 issue 和验证结论。[填写示例：PyTorch 2.15 flex_attention](../examples/pr-flex-attention-2.15.md) |
 
 绝对路径按同一目录结构识别。固定版本环境即使安装了 nightly 的 torch-npu，也使用固定版本模板。
 
@@ -108,7 +108,7 @@ python3 -B scripts/render_gpu_result.py "$RECEIPT" --draft "$RUN_DIR/pr-body.md"
 
 按当前结果重写表下对应设备的说明。回执字段、历史日志和 `--reuse` 示例见[设备验证回执](../references/device-verification-receipts.md)。
 
-用户只要草稿时，交付标题、正文和待补信息并结束；要求发布且开发、必要验证和审阅已完成时，继续下节。[已填写示例](../example/pr-module-call.md)
+用户只要草稿时，交付标题、正文和待补信息并结束；要求发布且开发、必要验证和审阅已完成时，继续下节。[已填写示例](../examples/pr-module-call.md)
 
 ## 4. 发布并回读
 
