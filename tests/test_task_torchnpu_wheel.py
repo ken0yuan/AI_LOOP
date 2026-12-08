@@ -36,7 +36,10 @@ class BatchWheelTests(unittest.TestCase):
         self.assertEqual(self.initial[FIELD], self.initial['torch_npu_wheel'])
         builds = self.root/self.base.name
         self.wheel(builds, 'first')
-        first = task_wheel(self.path, builds, root=self.root)
+        sources = {slot: {'commit': 'a' * 40, 'implementation_sha256': 'b' * 64} for slot in ('torchnpu', 'opplugin')}
+        first = task_wheel(self.path, builds, root=self.root, sources=sources)
+        self.assertEqual(task_wheel(self.path, builds, root=self.root), first)
+        self.assertEqual(json.loads(self.path.read_text())[FIELD + '-sources'], sources)
         self.assertEqual(first.read_bytes(), builds.read_bytes())
         self.assertEqual(first.parent.parent, self.root/'data/wheels/builds/test')
         self.wheel(builds, 'second')
@@ -45,6 +48,7 @@ class BatchWheelTests(unittest.TestCase):
         self.assertNotEqual(first.read_bytes(), second.read_bytes())
         builds.unlink()
         saved = json.loads(self.path.read_text())
+        self.assertNotIn(FIELD + '-sources', saved)
         self.assertEqual(saved['torch_npu_wheel'], self.initial['torch_npu_wheel'])
         refreshed = state.publish(self.path, saved, {'torch_npu_wheel': str(self.base)}, {}, root=self.root)
         self.assertEqual(refreshed[FIELD], saved[FIELD])

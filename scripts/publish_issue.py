@@ -12,11 +12,42 @@ import tempfile
 from urllib.parse import urlsplit
 
 import issue_gitcode as remote
-from publish_pr import PublishError, issue_lock, read, require, save, slug
+from publish_pr import ISSUE_DIRS, PublishError, git, issue_lock, issue_record, read, require, save, slug
 
 
 STATE = "issue-publish-state.json"
 SEARCH = "issue-search.json"
+
+
+def batch_directory(materials):
+    if materials.name in ISSUE_DIRS and (materials.parent / "basic_information.json").is_file():
+        return materials.parent
+    return materials
+
+
+def target_repository(materials, batch):
+    basic = read(batch / "basic_information.json")
+    if materials == batch:
+        require(not any((batch / name).is_dir() for name in ISSUE_DIRS),
+                "Pass --run-dir pointing to this batch's torchnpu or opplugin directory.")
+    if materials == batch or materials.name == "torchnpu":
+        return slug(basic["preparation_config"]["torch_npu_repo"])
+
+    source = basic.get("op_plugin_source")
+    require(isinstance(source, str) and source.strip(), "Missing op_plugin_source in basic_information.json.")
+    root = Path(__file__).resolve().parents[1]
+    if batch.parent.name == "run_data" and batch.parent.parent.name == "data":
+        root = batch.parent.parent.parent
+    checkout = (root / source).resolve()
+    require(Path(git(checkout, "rev-parse", "--show-toplevel").stdout.strip()).resolve() == checkout,
+            "op_plugin_source must point to the plugin checkout itself.")
+    upstream = git(checkout, "config", "--local", "--get", "remote.upstream.url", check=False)
+    require(upstream.returncode == 0, "The plugin checkout has no upstream remote.")
+    plugin_repo = slug(upstream.stdout)
+    torch_url = basic.get("preparation_config", {}).get("torch_npu_repo")
+    require(not torch_url or plugin_repo.casefold() != slug(torch_url).casefold(),
+            "The plugin upstream points to the torch_npu issue repository.")
+    return plugin_repo
 
 
 def digest(value):
@@ -36,11 +67,11 @@ def issue_number(value):
 def linked_number(url, repo):
     link = urlsplit(url)
     require(link.scheme in ("https", "http") and link.hostname, "Invalid issue URL.")
-    if link.hostname.lower() != "gitcode.com":
-        return None
+    require(link.hostname.lower() == "gitcode.com", "Expected an issue URL on gitcode.com.")
     match = re.fullmatch(r"/([\w.-]+/[\w.-]+)/issues/([1-9][0-9]*)/?", link.path)
     require(match, "Expected a GitCode issue URL ending in /issues/NUMBER.")
-    return int(match[2]) if match[1].casefold() == repo.casefold() else None
+    require(match[1].casefold() == repo.casefold(), f"Issue URL belongs to a different repository than {repo}.")
+    return int(match[2])
 
 
 @contextmanager
@@ -78,17 +109,18 @@ def decision_view(item):
 def finish(run, repo, current, metadata, status, receipt):
     """Persist the verified remote view obtained by the operation."""
     number = issue_number(current["number"])
+    run_id = batch_directory(run).name
     same_record = (str(receipt.get("repository", "")).casefold() == repo.casefold()
                    and str(receipt.get("number")) == str(number))
     if (same_record and receipt.get("status") == "created"
-            and receipt.get("run-id", receipt.get("run_id", run.name)) == run.name):
+            and receipt.get("run-id", receipt.get("run_id", run_id)) == run_id):
         status = "created"
     result = dict(receipt) if same_record else {}
     result.update({"status": status, "repository": repo, "number": number,
-                   "url": current["html_url"], "run-id": run.name,
+                   "url": current["html_url"], "run-id": run_id,
                    "title": current["title"], "body": current["body"]})
     if "run_id" in result:
-        result["run_id"] = run.name
+        result["run_id"] = run_id
     save(run / STATE, dict(metadata, phase="confirmed", number=number, status=status,
                            remote_digest=digest(decision_view(current))))
     save(run / "issue.json", result)
@@ -119,17 +151,32 @@ def same_repo(record, repo):
     return str(record.get("repository", "")).casefold() == repo.casefold()
 
 
+def peer_records(run, repo, filename):
+    """Read same-repository records from other batches in both directory layouts."""
+    batch = batch_directory(run)
+    slot = run.name if run != batch else "torchnpu"
+    for sibling in batch.parent.iterdir():
+        if sibling == batch or not sibling.is_dir():
+            continue
+        scoped = stored(sibling / slot / filename)
+        legacy = stored(sibling / filename)
+        for record in (scoped, legacy):
+            if same_repo(record, repo):
+                # A scoped retry may already have reconciled the legacy POST.
+                if (record is legacy and filename == STATE and same_repo(scoped, repo)
+                        and legacy.get("phase") == "creating" and scoped.get("phase") == "confirmed"
+                        and scoped.get("operation") == "create" and scoped.get("draft") == legacy.get("draft")
+                        and (not legacy.get("number") or str(legacy["number"]) == str(scoped.get("number")))):
+                    continue
+                yield sibling, record
+
+
 def recent_numbers(run, repo, terms):
     """Find matching local readbacks while GitCode's search index catches up."""
     if not terms:
         return set()
     numbers = set()
-    for record in run.parent.glob("*/issue.json"):
-        if record.parent == run:
-            continue
-        receipt = read(record)
-        if not same_repo(receipt, repo):
-            continue
+    for _, receipt in peer_records(run, repo, "issue.json"):
         # Older receipts may only carry the repository and number.
         text = "\n".join(value for value in (receipt.get("title"), receipt.get("body"))
                          if isinstance(value, str)).casefold()
@@ -147,9 +194,7 @@ def lookup(run, repo, draft, previous, keywords, link, receipt, intent, *, refre
         if same_repo(record, repo) and record.get("number"):
             hints.add(issue_number(record["number"]))
     if link:
-        number = linked_number(link, repo)
-        if number:
-            hints.add(number)
+        hints.add(linked_number(link, repo))
     snapshot = {"repository": repo, "draft": draft, "terms": terms, "hints": sorted(hints),
                 "versions": previous.get("versions", {})}
     # An interrupted or failed search must still be completed and shown to the caller.
@@ -210,16 +255,20 @@ def submit(run, repo, title, body, metadata, receipt):
 
 def publish(args):
     run = args.run_dir.resolve()
-    repo = slug(read(run / "basic_information.json")["preparation_config"]["torch_npu_repo"])
-    with issue_lock(run, "issue-publish:" + repo.casefold()):
+    batch = batch_directory(run)
+    repo = target_repository(run, batch)
+    with issue_lock(batch, "issue-publish:" + repo.casefold()):
         lines = (run / "issue-title.txt").read_text(encoding="utf-8-sig").splitlines()
         require(len(lines) == 1 and lines[0].strip(), "Expected one nonempty title line.")
         title = lines[0].strip()
         body = (run / "issue-body.md").read_text(encoding="utf-8-sig")
         require(body.strip(), "Empty issue-body.md.")
         draft = content_key(title, body)
-        receipt = stored(run / "issue.json")
-        state = stored(run / STATE)
+        receipt = issue_record(run, batch, repo)
+        state = issue_record(run, batch, repo, STATE)
+        if receipt.get("number") and state.get("number"):
+            require(issue_number(receipt["number"]) == issue_number(state["number"]),
+                    "The issue receipt and publish state identify different issues. Reconcile them first.")
         previous = stored(run / SEARCH)
         if not same_repo(previous, repo):
             previous = {}
@@ -265,18 +314,17 @@ def publish(args):
             return finish(run, repo, chosen, metadata, status, receipt)
 
         require(snapshot["terms"], "Search the main repository with at least one agent-chosen --keyword before creating.")
-        for path in run.parent.glob("*/" + STATE):
-            if path.parent != run:
-                other = read(path)
-                if (same_repo(other, repo) and other.get("phase") == "creating" and other.get("draft") == draft):
-                    return pending(repo, f"Run '{path.parent.name}' already sent this exact payload. Reconcile its POST first.")
+        for sibling, other in peer_records(run, repo, STATE):
+            if other.get("phase") == "creating" and other.get("draft") == draft:
+                return pending(repo, f"Run '{sibling.name}' already sent this exact payload. Reconcile its POST first.")
         return submit(run, repo, title, body, metadata, receipt)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--run-dir", type=Path, required=True)
+    common.add_argument("--run-dir", type=Path, required=True,
+                        help="Issue material directory for this batch: torchnpu/ or opplugin/.")
     commands = parser.add_subparsers(dest="command", required=True)
     search = commands.add_parser("search", parents=[common], help="Look up issues without publishing.")
     search.add_argument("--keyword", action="append", default=[], help="Search term chosen by the caller; repeat as needed.")

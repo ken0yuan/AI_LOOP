@@ -32,5 +32,6 @@
       "regional_proxy_endpoint": "https://obs.ap-southeast-1.myhuaweicloud.com"
     }
   },
-  "torch_npu_fork_repo": "https://gitcode.com/ken0yuan/pytorch.git"
+  "torch_npu_fork_repo": "https://gitcode.com/ken0yuan/pytorch.git",
+  "op_plugin_fork_repo": "https://gitcode.com/ken0yuan/op-plugin.git"
 }

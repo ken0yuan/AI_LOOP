@@ -25,7 +25,8 @@ class EnvironmentResultTests(unittest.TestCase):
         self.installation_statuses=[]
         task=dict(preparation_status='INPUTS_READY',environment_status='NOT_READY',python_version=self.version,
                   pytorch_source='data/source_code/pytorch',pytorch_version='1.0.0',torch_npu_version='1.0.0',
-                  caller_note='preserve this',**{'problem-description':'API `torch.add` needs adaptation'})
+                  op_plugin_source='data/source_code/torch_npu/third_party/op-plugin',
+                  op_plugin_commit='a'*40, caller_note='preserve this',**{'problem-description':'API `torch.add` needs adaptation'})
         for name,key in [('torch','pytorch_wheel'),('torch_npu','torch_npu_wheel')]:
             wheel=wheels/(name+'-1.0.0-py3-none-any.whl')
             with zipfile.ZipFile(wheel,'w') as archive:
@@ -35,7 +36,9 @@ class EnvironmentResultTests(unittest.TestCase):
         self.basic=self.run/'basic_information.json';self.basic.write_text(json.dumps(task))
         (self.run/'requirements.txt').write_text('packaging==25.0\n')
         (self.run/'log/step0-preparation.json').write_text(json.dumps({'status':'INPUTS_READY'}))
-        (self.run/'log/step0-source.json').write_text(json.dumps({'status':'SOURCE_READY'}))
+        (self.run/'log/step0-source.json').write_text(json.dumps({
+            'status':'SOURCE_READY', 'op_plugin_source':task['op_plugin_source'],
+            'op_plugin_commit':task['op_plugin_commit']}))
         self.venv=self.data/'venv'/('python-'+self.version)
 
     def run_command(self, argv, **kwargs):

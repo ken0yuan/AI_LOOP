@@ -283,7 +283,8 @@ def prepare(path):
         config = state.task_config(basic)
         phase = 'fixed-environment'
         try:
-            state.write_json(path,state.reset_environment(dict(basic,preparation_status='BASIC_READY')))
+            basic = state.reset_source_preparation(basic)
+            state.write_json(path, basic)
             # Lock across aliases of a release and across the whole handoff for this interpreter.
             lock_name = '.fixed-'+'.'.join(map(str,(*release.release,0,0)[:3]))+'-py'+config['python_version']+'.lock'
             with state.locked(DATA/'venv'/lock_name):

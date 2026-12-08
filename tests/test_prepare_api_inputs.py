@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout, redirect_stderr
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -49,6 +50,8 @@ class PreparationTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.data = self.root / 'data'
         self.data.mkdir()
+        self.patch_git_protocol = patch.dict(os.environ, {'GIT_ALLOW_PROTOCOL': 'file'})
+        self.patch_git_protocol.start()
         self.patch_root = patch.object(prepare, 'ROOT', self.root)
         self.patch_data = patch.object(prepare, 'DATA', self.data)
         self.patch_root.start()
@@ -83,6 +86,7 @@ class PreparationTests(unittest.TestCase):
             root_patch.stop()
         self.patch_source_data.stop()
         self.patch_data.stop()
+        self.patch_git_protocol.stop()
         self.patch_root.stop()
         self.temp.cleanup()
 
@@ -92,11 +96,16 @@ class PreparationTests(unittest.TestCase):
             raise RuntimeError(result.stderr)
         return result.stdout.strip()
 
-    def origin(self, name, branch):
+    def origin(self, name, branch, *, op_plugin=False):
         root = self.root / name
         self.git('init', '-b', branch, root)
         (root/'torch_npu').mkdir()
         (root/'torch_npu/__init__.py').write_text('# fixture\n')
+        if op_plugin:
+            plugin = self.root / (name + '-op-plugin')
+            self.git('init', '-b', 'master', plugin)
+            self.commit(plugin, 'plugin source')
+            self.git('-C', root, 'submodule', 'add', plugin, 'third_party/op-plugin')
         first = self.commit(root, 'first')
         latest = self.commit(root, 'latest')
         return root, first, latest
@@ -142,8 +151,13 @@ class PreparationTests(unittest.TestCase):
 
     def fixtures(self):
         pt_repo, pt_wheel_commit, pt_latest = self.origin('pytorch-origin', 'main')
-        npu_repo, npu_wheel_commit, npu_latest = self.origin('npu-origin', 'master')
-        self.config.update(pytorch_repo=str(pt_repo), torch_npu_repo=str(npu_repo), torch_npu_fork_repo=None)
+        npu_repo, npu_wheel_commit, npu_latest = self.origin('npu-origin', 'master', op_plugin=True)
+        npu_fork = self.root / 'npu-fork.git'
+        plugin_fork = self.root / 'plugin-fork.git'
+        for fork in (npu_fork, plugin_fork):
+            self.git('init', '--bare', fork)
+        self.config.update(pytorch_repo=str(pt_repo), torch_npu_repo=str(npu_repo),
+                           torch_npu_fork_repo=str(npu_fork), op_plugin_fork_repo=str(plugin_fork))
         urls = self.urls(pt_wheel_commit[:10], npu_wheel_commit[:10])
         pt = self.wheel('torch', pt_wheel_commit, version='2.16.0a0+gitunknown')
         npu = self.wheel('torch_npu', npu_wheel_commit, requires='torch==2.16.0a0')
@@ -203,7 +217,9 @@ class PreparationTests(unittest.TestCase):
 
     def test_torchnpu_updates_actual_mainline_in_the_same_directory(self):
         origin, _, latest = self.origin('source-origin', 'master')
-        first = sources.refresh_torchnpu(str(origin),self.log,data_root=self.data)
+        fork = self.root / 'fork.git'
+        self.git('init', '--bare', fork)
+        first = sources.refresh_torchnpu(str(origin),self.log,data_root=self.data,fork_remote=str(fork))
         advanced = self.commit(origin, 'advanced')
         second = sources.refresh_torchnpu(str(origin),self.log,data_root=self.data)
         self.assertEqual(first['main_branch'], 'master')
@@ -215,7 +231,9 @@ class PreparationTests(unittest.TestCase):
 
     def test_modified_snapshot_is_preserved(self):
         origin, _, _ = self.origin('source-origin', 'main')
-        snapshot = sources.refresh_torchnpu(str(origin),self.log,data_root=self.data)
+        fork = self.root / 'fork.git'
+        self.git('init', '--bare', fork)
+        snapshot = sources.refresh_torchnpu(str(origin),self.log,data_root=self.data,fork_remote=str(fork))
         local = Path(snapshot['path']) / 'local-work.txt'
         local.write_text('keep me')
         with self.assertRaisesRegex(ValueError, 'local changes'):
@@ -240,7 +258,20 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(basic['torch_npu_main_commit'], npu_latest)
         self.assertEqual(basic['torch_npu_commit'], npu_wheel_commit)
         self.assertEqual(self.git('-C',self.data/'source_code/torch_npu','rev-parse','HEAD'),npu_wheel_commit)
-        self.assertEqual(json.loads((self.run_dir/'log/step0-source.json').read_text())['status'],'SOURCE_READY')
+        receipt = json.loads((self.run_dir/'log/step0-source.json').read_text())
+        self.assertEqual(receipt['status'], 'SOURCE_READY')
+        self.assertEqual(basic['op_plugin_source'], 'data/source_code/torch_npu/third_party/op-plugin')
+        plugin = self.root / basic['op_plugin_source']
+        self.assertEqual(basic['op_plugin_commit'], self.git('-C', plugin, 'rev-parse', 'HEAD'))
+        for key in ('op_plugin_source', 'op_plugin_commit'):
+            self.assertEqual(receipt[key], basic[key])
+        fork = self.config['op_plugin_fork_repo']
+        self.assertEqual(self.git('-C', self.config['torch_npu_fork_repo'], 'rev-parse', 'master'), npu_latest)
+        self.assertEqual(self.git('-C', fork, 'rev-parse', 'master'), self.git('-C', plugin, 'rev-parse', 'master'))
+        self.assertEqual(basic['preparation_config']['op_plugin_fork_repo'], fork)
+        self.assertEqual(self.git('-C', plugin, 'remote', 'get-url', 'origin'), fork)
+        self.assertEqual(self.git('-C', plugin, 'remote', 'get-url', 'upstream'),
+                         str(self.root/'npu-origin-op-plugin'))
         self.assertNotEqual(npu_latest, npu_wheel_commit)
         self.assertNotIn('torch_npu_source', basic)
         self.assertEqual(record['status'], 'INPUTS_READY')
@@ -335,7 +366,10 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(wheel_fetch.main(['--basic-information',str(path),'--data-root',str(self.data)]),0)
             self.assertEqual(json.loads(path.read_text())['preparation_status'],'INPUTS_READY')
             self.assertEqual(sources.main(['--basic-information',str(path)]),0)
-        self.assertEqual(json.loads(path.read_text())['preparation_status'],'SOURCES_READY')
+        partial = json.loads(path.read_text())
+        self.assertEqual(partial['preparation_status'], 'SOURCES_READY')
+        self.assertNotIn('op_plugin_source', partial)
+        self.assertNotIn('op_plugin_commit', partial)
 
     def test_installer_rejects_partial_json_before_creating_environment(self):
         path=self.seed();errors=io.StringIO()

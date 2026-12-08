@@ -80,7 +80,12 @@ class SharedIssuePublication(unittest.TestCase):
     def gitcode(self, tool, *args, **kwargs):
         self.assertEqual(tool, "gitcode")
         value = None
-        if args[:2] == ("auth", "status"):
+        if args[0] == "api" and "/comments?" in args[1]:
+            value = getattr(self, "compile_notes", [])
+        elif args[:2] == ("pr", "comment"):
+            self.compile_notes = [{"id": 1, "body": "compile"}]
+            value = self.compile_notes[0]
+        elif args[:2] == ("auth", "status"):
             pass
         elif args[0] == "api":
             path = args[1].split("/")
@@ -182,6 +187,25 @@ class SharedIssuePublication(unittest.TestCase):
                     pub.delivery_status(self.run_dir, dict(scope, **{"api-status": {"torch.x": status}}))
         pub.save(path, {"results": [dict(row, strategy="已支持", execution="not_run")]})
         self.assertEqual(pub.delivery_status(self.run_dir, scope), {"torch.x": "支持"})
+
+    def test_matching_scoped_issue_receipt_reaches_pr_publication(self):
+        (self.run_dir / "issue.json").unlink()
+        for name in ("torchnpu", "opplugin"):
+            (self.run_dir / name).mkdir()
+        for slot in ("torchnpu", "opplugin"):
+            with self.subTest(slot=slot):
+                torch_repo = UPSTREAM if slot == "torchnpu" else "org/torch"
+                basic = {"preparation_config": {"torch_npu_repo": "https://gitcode.com/" + torch_repo}}
+                pub.save(self.run_dir / "basic_information.json", basic)
+                for name in ("torchnpu", "opplugin"):
+                    target = UPSTREAM if slot == name else "org/other"
+                    pub.save(self.run_dir / name / "issue.json", {"number": 7, "repository": target,
+                             "url": f"https://gitcode.com/{target}/issues/7"})
+                self.assertEqual(pub.issue_record(self.run_dir / slot, self.run_dir, UPSTREAM)["url"], ISSUE)
+                if slot == "torchnpu":
+                    pub.publish(self.args)
+                    self.assertEqual(pub.read(self.run_dir / slot / "pr.json")["issue-url"], ISSUE)
+                    self.assertFalse((self.run_dir / "pr.json").exists())
 
     def test_create_then_resume_only_own_pr(self):
         self.sibling(head="batch-a", number=10)

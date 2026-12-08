@@ -36,16 +36,15 @@ def table_parts(section, header, optional_reason=False):
     return lines[:indexes[0]], rows[2:], lines[indexes[-1]+1:]
 
 
-def validate_api_body(body, template, changed_paths, upstream_template=None, classification_db=None):
+def validate_layout(body, layout):
     if re.search(r"<!--|\{\{[^{}\n]*\}\}", body):
         raise ValueError("正文仍含模板提示或占位符")
     parts = HEADING.split(body)
-    layout = upstream_template or template
     if parts[0].strip() or parts[1::2] != HEADING.findall(layout) or re.search(r"^#{1,6}\s", ''.join(parts[2::2]), re.M):
         raise ValueError("正文章节标题或顺序不符合模板")
     sections = dict(zip(parts[1::2], parts[2::2]))
     if not {"合入来源", "CheckList", "修改方案", "功能验证"} <= sections.keys():
-        raise ValueError("目标模板缺少 API 正文必需的栏目")
+        raise ValueError("目标模板缺少 PR 正文必需的栏目")
     if not all(v.strip() for v in sections.values()):
         raise ValueError("正文章节为空")
     for name in ("合入来源", "CheckList"):
@@ -53,6 +52,11 @@ def validate_api_body(body, template, changed_paths, upstream_template=None, cla
         source = dict(zip(HEADING.split(layout)[1::2], HEADING.split(layout)[2::2]))[name]
         if re.findall(pattern, sections[name], re.M) != re.findall(pattern, source, re.M):
             raise ValueError(f"【{name}】勾选项不符合模板")
+    return sections
+
+
+def validate_api_body(body, template, changed_paths, upstream_template=None, classification_db=None):
+    sections = validate_layout(body, upstream_template or template)
     plan = sections["修改方案"].strip()
     headers = [cells(line) for line in template.splitlines() if line.startswith("| ") and "{{" not in line]
     if len(headers) == 2:

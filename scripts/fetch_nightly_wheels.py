@@ -12,7 +12,6 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from email.parser import Parser
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,6 +39,7 @@ except ImportError:
 from obs_downloader import make_downloader, RoutedDownloader
 from wheel_artifacts import wheel_identity, select_bundle
 import preparation_state as task_state
+from preparation_state import sha256
 import fetch_latest_sources as source_fetch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,11 +195,6 @@ def wheel_info(path, config):
 
 
 
-def sha256(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-
-
 
 def download_wheels(selection, downloader, config, *, data_root=None):
     data_root = Path(data_root) if data_root is not None else ROOT / 'data'
@@ -284,7 +279,8 @@ def resolve(config):
 def publish_wheel_inputs(path, basic, selection, wheels, data_root, wheel_source, sources=None):
     checkout = source_fetch.complete_wheel_sources(wheels['torch-npu'],
         path.parent/'log/fetch-latest-sources.log',data_root=data_root,
-        result_path=path.parent/'log/step0-source.json',ref=basic.get('torch_npu_ref'))
+        result_path=path.parent/'log/step0-source.json',ref=basic.get('torch_npu_ref'),
+        op_plugin_fork=basic['preparation_config'].get('op_plugin_fork_repo'))
     if sources is None:
         sources = json.loads((path.parent/'log/step0-preparation.json').read_text())['sources']
     sources['torch_npu'].update(checkout, type='git-wheel')
@@ -293,6 +289,7 @@ def publish_wheel_inputs(path, basic, selection, wheels, data_root, wheel_source
                'torch_npu_version':wheels['torch-npu']['version'], 'torch_npu_wheel':wheels['torch-npu']['path'],
                'pytorch_wheel_commit':wheels['torch']['commit'], 'torch_npu_wheel_commit':wheels['torch-npu']['commit']}
     updates['torch_npu_commit']=checkout['commit']
+    updates.update({key: checkout[key] for key in task_state.OP_PLUGIN_FIELDS})
     updated=task_state.publish(path,basic,updates,{'selection':selection,'wheels':wheels,'sources':sources,
                 'wheel_source':wheel_source,'wheels_completed_at':datetime.now(timezone.utc).isoformat()},root=ROOT)
     return updated
@@ -310,7 +307,7 @@ def fetch_for_task(args):
         phase='selection'
         try:
             if not args.dry_run:
-                basic = task_state.reset_environment(basic)
+                basic = task_state.reset_source_preparation(basic)
                 task_state.write_json(path, basic)
             config = task_state.task_config(basic)
             downloader, selection = resolve(config)
@@ -359,7 +356,7 @@ def main(argv=None):
             record['sources']=source_fetch.prepare_sources(config,selection,downloader,log,data_root=args.data_root)
             record['wheels'] = download_wheels(selection, downloader, config, data_root=args.data_root)
             checkout = source_fetch.complete_wheel_sources(record['wheels']['torch-npu'],
-                log,data_root=args.data_root)
+                log,data_root=args.data_root,op_plugin_fork=config.get('op_plugin_fork_repo'))
             record['sources']['torch_npu'].update(checkout, type='git-wheel')
             record['sources']['torch_npu'].pop('main_branch', None)
             record['completed_at'] = datetime.now(timezone.utc).isoformat()

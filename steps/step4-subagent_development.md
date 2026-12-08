@@ -6,9 +6,9 @@
 
 本次运行目录提供`basic_information.json`、`requirements.txt`、`adapt-information.json`及已有问题、PR、CI等材料。主agent按以下三步完成本批任务。
 
-## 第一步：提交issue
+## 第一步：创建或复用 torch_npu 的 issue
 
-执行[Step 4.1：提交issue](step4.1-create_issue.md)，传入问题描述、问题分析及补充证据的实际文件路径，并提供本次运行目录和目标仓。材料可以合并为一份报告，也可以是多份文件，不固定文件名。主agent先按适用的issue模板整理正文，核对材料和缺项后再创建或复用issue，将链接保存到本次运行目录；核心材料缺失时返回补充，不启动开发。
+调用子代理前，主控按 [Step 4.1](step4.1-create_issue.md) 在 torch_npu 主仓创建或复用本批 issue，写清本批 API、问题和验收目标，将链接保存到本次运行目录。向 Step 4.1 提供运行目录、问题描述、问题分析及补充证据的实际路径。材料可合并为一份报告，也可分开提供。核心材料缺失时先补齐，再启动开发。
 
 ## 第二步：编排并调用subagent
 
@@ -30,8 +30,8 @@
 | 本次运行目录 | 完整run-id目录的绝对路径；其中全部文件和子目录均可按需读取，后续新增材料自动纳入 |
 | 本次任务与问题 | 当前计划项；`basic_information.json`的`problem-description`及运行目录中的issue、PR、CI等材料 |
 | 已安装环境 | `basic_information.json`的`python`、`venv`、`activate`及环境准备状态；`requirements.txt`为本次依赖清单 |
-| 两份源码 | `basic_information.json`的`pytorch_source`、`torch_npu_latest_source`，以及同文件中的版本和提交信息 |
-| 实际开发分支 | `adapt-information.json`的`development-branch`；整批沿用该分支 |
+| 源码位置 | `basic_information.json` 的 `pytorch_source`、`torch_npu_latest_source` 和 `op_plugin_source` 分别指向 PyTorch、torch_npu 和 op-plugin。`op_plugin_commit` 是本批 wheel 对应的插件提交 |
+| 实际开发分支 | torch_npu 和 op-plugin 使用 `adapt-information.json` 中的同一个 `development-branch` 名称。`git-control.head-commit` 和 `git-control.op-plugin.head-commit` 分别记录最近一次 Step 3 就绪时的提交。核对本批插件改动时，从首次就绪时记录的 `git-control.op-plugin-commit` 开始比较 |
 
 ### 3. 按subagent类型准备专属交接内容
 
@@ -58,9 +58,9 @@
 
 ### 4. 调用子代理并接收结果
 
-由子代理报告当前计划项是否完成。未完成时，主控继续跟进该计划项；完成后接收子代理的交付结果。
+子代理定位到需要修改 op-plugin 的 API 时，直接在本批插件开发分支上实施并验证。每个计划项完成后，子代理按 API 交回实际改动的仓库、文件及验证结果。未完成的计划项由主控继续跟进。
 
-## 第三步：生成 PR
+## 第三步：核对本批改动并准备 PR
 
 按计划项的 `agentname` 收集对应子技能交回的发布材料。
 
@@ -68,8 +68,16 @@
 
 使用 api-adaptation 交回的交付清单、改动说明及验证报告，结果入口为本次运行目录的 `api-loop/result.json`。测试或辅助文件在验证后有改动时，交给原子代理重新验证。
 
-子代理建议撤回某项 API 时，主控核对 Step 3 的实现改动、实际加载的构建和失败日志，再看换条实现路径会怎样。报告只解释了当前接口为什么失败时，把失败用例交回子代理，由子代理选择修改哪一层实现，并用原用例验证。复测通过后，由子代理按 api-adaptation 的代码复核流程登记支持状态。只有源码或实测能说明原用法必需的能力在目标设备上无法实现时，才用该报告执行撤回。
+子代理建议撤回某项 API 时，主控核对 api-adaptation 在 Step 3 所做的实现改动、实际加载的构建和失败日志，再看换条实现路径会怎样。报告只解释了当前接口为什么失败时，把失败用例交回子代理，由子代理选择修改哪一层实现，并用原用例验证。复测通过后，由子代理按 api-adaptation 的代码复核流程登记支持状态。只有源码或实测能说明原用法必需的能力在目标设备上无法实现时，才用该报告执行撤回。
+
+### 有插件改动时调用 Step 4.1 创建或复用 op-plugin 的 issue
+
+本批子代理开发完成后，主控以 `git-control.op-plugin-commit` 为起点，在 op-plugin 仓核对本批最终保留的改动，并与逐 API 交付结果对照。确认本批有插件改动时，调用 [Step 4.1](step4.1-create_issue.md)，指定目标仓为 op-plugin，传入本次运行目录、本仓要解决的问题、涉及的 API、实际改动和验证结果。由 Step 4.1 根据问题选择模板，创建或复用 issue。
+
+本批没有插件改动时，跳过插件 issue、PR 和分支推送。如果本批依赖之前的插件 PR，在本批发布材料中关联已有 PR。
+
+共享映射继续指向本批开发分支。只发布 torch_npu 时，由 [Step 4.2](step4.2-create_pr.md) 在发布成功后清理本批未使用的插件分支。
 
 ### 创建或更新 PR
 
-各计划项的发布材料齐备后，主控将材料、本次运行目录、关联 issue 和开发分支交给 [Step 4.2](step4.2-create_pr.md)。发布成功后，结束 SKILL。
+各计划项的材料齐备后，主控对照实际改动核实 `api-adaptation` 交回的 `publish-repositories`，逐仓调用 [Step 4.2](step4.2-create_pr.md)，每次交付本次运行目录、本批需要发 PR 的所有仓库名、当前目标仓、本仓的开发分支、涉及的 API 及对应验证材料。torch_npu PR 关联本次运行目录下 `torchnpu/issue.json` 中的 issue，op-plugin PR 关联 `opplugin/issue.json` 中的 issue。各仓的 PR 草稿和发布记录保存在各自的 issue 所在目录。清单中的 PR 均已回读，如果有双 PR ，他们的正文已相互引用后，结束本批发布。

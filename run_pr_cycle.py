@@ -45,9 +45,10 @@ def run_once(claude, data):
         prompt = (
             f"在当前 AI_LOOP 工作树执行一轮定时 PR 跟踪，轮次标识 {run_id}。"
             "调度器已取得 data/.pr-review-cycle.lock，并在本轮全程持锁。"
-            "阅读 SKILL.md 与 steps/step0.1-pr_reconciliation.md，按定时入口从无参 "
-            "python3 -B scripts/reconcile_prs.py 开始。按返回结果处理已核实的开放 PR，"
-            "按需进入 Step 5，遵守其回读去重和跨轮审批规则。本轮不进入常规新需求适配。"
+            "阅读 SKILL.md 与 steps/step0.1-pr_reconciliation.md，执行 "
+            "python3 -B scripts/reconcile_prs.py --collect-reviews。遍历返回的全部 review_batches。"
+            "每个有待办的 run_data 只进入一次 Step 5，先读齐该批全部 PR 和采集记录。"
+            "某批资料不全就记录原因并继续下一批。遵守回读去重和跨轮审批规则。本轮不进入常规新需求适配。"
             "结束时汇总已处理项、未完成项及原因。"
         )
         with logfile.open("x", encoding="utf-8") as output:

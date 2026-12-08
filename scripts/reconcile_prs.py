@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import os
 import re
@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from preparation_state import locked, write_json, relative_path
-from pr_tracking import file_lock, load_index, receipt_url
+from pr_tracking import REPOSITORY_DIRS, file_lock, load_index, receipt_url
 from prepare_development_branch import read_object
 from branch_mapping import grouped_mapping
 from refresh_api_support_db import NIGHTLY_TABLE, OFFLINE_STATES
@@ -22,6 +22,7 @@ from refresh_api_support_db import NIGHTLY_TABLE, OFFLINE_STATES
 ROOT = Path(__file__).resolve().parents[1]
 STRATEGIES = {'补充testcase': '补充testcase', '待适配': '待适配', '支持': '已支持'}
 OPEN_STATES = {'open', 'opened'}
+RECONCILE_ERRORS = (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 
 
 def replace_text(path, text):
@@ -108,6 +109,16 @@ def view_pr(record):
     return value
 
 
+def receipt_run(path, root):
+    run = path.parent
+    runs = (root / 'data/run_data').resolve()
+    if run.parent != runs and run.name in REPOSITORY_DIRS:
+        run = run.parent
+    if path.name != 'pr.json' or run.parent != runs:
+        raise ValueError('需要本批次的 PR 收据')
+    return run
+
+
 def open_review_entry(path, record, remote, root):
     """Describe an identity-verified open PR whose review comments need checking.
 
@@ -121,8 +132,9 @@ def open_review_entry(path, record, remote, root):
             or base['repo']['full_name'].lower() != record['repository'].lower()):
         raise ValueError('开放PR来源或目标与本地发布记录不一致')
     commit = record.get('commit')
-    return {'run_id': path.parent.name,
-            'run_dir': relative_path(path.parent, root),
+    run = receipt_run(path, root)
+    return {'run_id': run.name,
+            'run_dir': relative_path(run, root),
             'pr_record': relative_path(path, root),
             'pr': int(record['number']), 'repository': record['repository'],
             'fork': record['fork'], 'branch': head['ref'],
@@ -133,8 +145,7 @@ def open_review_entry(path, record, remote, root):
 def read_review_comments(path, *, root=ROOT):
     """Save one complete GitCode discussion snapshot in the PR's run directory."""
     path = (root / path).resolve()
-    if path.name != 'pr.json' or path.parent.parent != (root / 'data/run_data').resolve():
-        raise ValueError('采集评审需要本批 data/run_data/<run-id>/pr.json')
+    receipt_run(path, root)
     record = read_object(path)
     remote = view_pr(record)
     if remote.get('merged') or remote.get('state') not in OPEN_STATES:
@@ -197,26 +208,27 @@ def resolve_rows(conn, names, table):
     return rows
 
 
-def finish_merged(database, mapping_path, record_path, record, remote):
-    head, base = remote['head'], remote['base']
-    branch = record['head']
-    expected = record['commit']
-    if (head['ref'] != branch or head['sha'] != expected
-            or head['repo']['full_name'].lower() != record['fork'].lower()
-            or base['repo']['full_name'].lower() != record['repository'].lower()):
-        raise ValueError('PR来源、提交或目标与本地发布记录不一致')
+def finish_merged_batch(database, mapping_path, receipts, scope):
+    branches = {record['head'] for path, record in receipts}
+    if len(branches) != 1:
+        raise ValueError('同批 PR 开发分支不一致')
+    branch = branches.pop()
     versioned = re.fullmatch(r'adapt-(nightly|[0-9]+\.[0-9]+)-set-[0-9a-f]{12}', branch)
     group = versioned[1] if versioned else 'nightly'
     table = NIGHTLY_TABLE if group == 'nightly' else f'{NIGHTLY_TABLE}_{group}'
-    adapt_path = record_path.parent / 'adapt-information.json'
-    statuses = record.get('api-status')
-    scope = read_object(adapt_path) if adapt_path.is_file() else {}
-    if scope.get('withdrawing-api') or (statuses is None and scope.get('withdrawn-apis')):
+    if scope.get('withdrawing-api'):
         raise ValueError('撤项后需要核实本次合入的 PR 收据才能回填')
-    if statuses is None and adapt_path.is_file():
-        statuses = scope.get('api-status')
-    if not isinstance(statuses, dict) or not statuses:
-        raise ValueError('已合入PR缺少逐API状态，不能回填或清理')
+    statuses = {}
+    for path, record in receipts:
+        snapshot = record.get('api-status')
+        if snapshot is None and len(receipts) == 1 and not scope.get('withdrawn-apis'):
+            snapshot = scope.get('api-status')
+        if not isinstance(snapshot, dict) or not snapshot:
+            raise ValueError('已合入PR缺少逐API状态，不能回填或清理')
+        for name, status in snapshot.items():
+            if name in statuses and statuses[name] != status:
+                raise ValueError('同一 API 出现相互冲突的状态: ' + name)
+            statuses[name] = status
     if any(status not in STRATEGIES for status in statuses.values()):
         raise ValueError('PR包含无效API状态')
     with closing(sqlite3.connect(database.as_uri() + '?mode=rw', uri=True)) as conn:
@@ -260,10 +272,50 @@ def finish_merged(database, mapping_path, record_path, record, remote):
     for task in removed:
         del latest_mapping[task]
     write_json(mapping_path, groups)
-    write_json(record_path, dict(record, **{'cleanup-completed': True}))
-    return {'pr': record['number'], 'branch': branch, 'api-status': canonical_status,
+    return {'pr': receipts[0][1]['number'], 'branch': branch, 'api-status': canonical_status,
             'removed_tasks': removed, 'classification_reasons_removed': reasons_removed,
             'status': 'MERGED_PR_RECONCILED'}
+
+
+def batch_receipts(run, root, required):
+    records = {}
+    slots = set()
+    for directory in (run, *(run / slot for slot in REPOSITORY_DIRS)):
+        candidate = directory / 'pr.json'
+        if not candidate.exists():
+            continue
+        if receipt_run(candidate.resolve(), root) != run:
+            raise ValueError('PR 收据路径与批次不一致')
+        record = read_object(candidate)
+        url = receipt_url(record).lower()
+        if url in records and records[url][0].parent != run:
+            raise ValueError('同一 PR 回执出现在两个仓库目录')
+        records[url] = candidate, record
+    for candidate, record in records.values():
+        slot = candidate.parent.name if candidate.parent != run else (
+            'opplugin' if record['repository'].lower().endswith('/op-plugin') else 'torchnpu')
+        if slot in slots or required is not None and slot not in required:
+            raise ValueError('PR 收据与本批发布范围不一致')
+        slots.add(slot)
+    return records, slots
+
+
+def sync_tracked_pr(path, record, entry, root, viewer):
+    remote = viewer(record)
+    identity = open_review_entry(path, record, remote, root)
+    if remote.get('merged') is True:
+        if identity['head_sha'] != record['commit']:
+            raise ValueError('已合入PR提交与本地发布记录不一致')
+        entry['pr_status'] = 'merged_pending'
+    elif entry['pr_status'] in ('merged_pending', 'merged'):
+        raise ValueError('已确认合入的PR与远端状态不一致')
+    elif remote.get('state') in OPEN_STATES:
+        entry['pr_status'] = 'open'
+        return identity
+    elif remote.get('state') == 'closed':
+        entry['pr_status'] = 'closed'
+    else:
+        raise ValueError('无法识别远端PR状态')
 
 
 def reconcile(*, root=ROOT, viewer=view_pr):
@@ -275,58 +327,123 @@ def reconcile(*, root=ROOT, viewer=view_pr):
     with locked(data / 'source_code/.torchnpu-source.lock'), file_lock(data / '.pr-tracking.lock', wait=True):
         index = load_index(data)
         updated = [entry.copy() for entry in index.values()]
-        for current in updated:
-            if current['pr_status'] == 'merged':
+        groups = {}
+        for entry in updated:
+            groups.setdefault(entry['run_data'], []).append(entry)
+        review_batches = []
+        for run_data, entries in groups.items():
+            if all(entry['pr_status'] == 'merged' for entry in entries):
                 continue
-            path = root / current['run_data'] / 'pr.json'
+            run = root / run_data
+            path = run / 'pr.json'
+            batch_open = []
+            failures = len(pending)
             try:
-                record = read_object(path)
-                if receipt_url(record).lower() != current['pr_url'].lower():
-                    raise ValueError('PR索引与批次发布记录不一致')
-                if record.get('cleanup-completed') is True:
-                    current['pr_status'] = 'merged'
-                    continue
-                remote = viewer(record)
-                if int(remote['number']) != int(record['number']):
-                    raise ValueError('远端PR编号与发布记录不一致')
-                if remote.get('merged') is True:
-                    if current['pr_status'] != 'merged_pending':
-                        current['pr_status'] = 'merged_pending'
-                        write_json(data / 'pr-tracking.json', updated)
-                    done.append(finish_merged(database, mapping, path, record, remote))
-                    current['pr_status'] = 'merged'
-                elif current['pr_status'] == 'merged_pending':
-                    raise ValueError('已确认合入的PR与远端状态不一致')
-                elif remote.get('state') in OPEN_STATES:
-                    open_reviews.append(open_review_entry(path, record, remote, root))
-                    current['pr_status'] = 'open'
-                elif remote.get('state') == 'closed':
-                    current['pr_status'] = 'closed'
-                else:
-                    raise ValueError('无法识别远端PR状态')
-            except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error) as error:
+                scope_path = run / 'adapt-information.json'
+                scope = read_object(scope_path) if scope_path.exists() else {}
+                required = scope.get('publish-repositories')
+                if required is not None and (not isinstance(required, list) or not required
+                        or any(slot not in REPOSITORY_DIRS for slot in required)):
+                    raise ValueError('无效的 publish-repositories')
+                records, slots = batch_receipts(run, root, required)
+                urls = sorted(entry['pr_url'].lower() for entry in entries)
+                if set(records) - set(urls):
+                    raise ValueError('批次发布记录中有 PR 未登记到索引')
+                expected = set(required or slots)
+                uncertain = not required and any(
+                    (run / slot / name).is_file() for slot in set(REPOSITORY_DIRS) - slots
+                    for name in ('issue.json', 'publish-state.json'))
+                complete_scope = slots == expected and set(records) == set(urls)
+                completed = complete_scope and not uncertain and any(
+                    rec.get('cleanup-completed') is True and
+                    (rec.get('cleanup-pr-urls') == urls or len(urls) == 1 and 'cleanup-pr-urls' not in rec)
+                    for _, rec in records.values())
+                if not completed:
+                    for entry in entries:
+                        path = run / 'pr.json'
+                        try:
+                            url = entry['pr_url'].lower()
+                            if url not in records:
+                                raise ValueError('PR索引与批次发布记录不一致: ' + url)
+                            path, record = records[url]
+                            review = sync_tracked_pr(path, record, entry, root, viewer)
+                            if review:
+                                batch_open.append(review)
+                        except RECONCILE_ERRORS as error:
+                            pending.append({'pr_record': str(path), 'reason': str(error)})
+                    if uncertain:
+                        raise ValueError('另一仓已有发布材料，请核实本批 publish-repositories')
+                    if (not complete_scope or failures != len(pending)
+                            or any(e['pr_status'] != 'merged_pending' for e in entries)):
+                        continue
+                    write_json(data / 'pr-tracking.json', updated)
+                # Use api-adaptation's result lock while closing its final handoff.
+                result_lock = run / 'api-loop/result.npu.lock'
+                outcome = None
+                with file_lock(result_lock, wait=True) if result_lock.parent.is_dir() else nullcontext():
+                    if (read_object(scope_path) if scope_path.exists() else {}) != scope:
+                        raise ValueError('批次交付范围有更新，下轮重新核对')
+                    if not completed:
+                        outcome = finish_merged_batch(database, mapping, list(records.values()), scope)
+                    for path, record in records.values():
+                        marker = {'cleanup-completed': True}
+                        if len(urls) > 1:
+                            marker['cleanup-pr-urls'] = urls
+                        if any(record.get(k) != v for k, v in marker.items()):
+                            write_json(path, {**record, **marker})
+                for entry in entries:
+                    entry['pr_status'] = 'merged'
+                if outcome is not None:
+                    done.append(outcome)
+            except RECONCILE_ERRORS as error:
                 pending.append({'pr_record': str(path), 'reason': str(error)})
+            finally:
+                open_reviews.extend(batch_open)
+                if batch_open:
+                    review_batches.append({'run_data': run_data, 'prs': [dict(e) for e in entries],
+                                           'open_pr_reviews': batch_open, 'complete': failures == len(pending)})
         if updated != list(index.values()):
             write_json(data / 'pr-tracking.json', updated)
     # Upstream testcase matching is deferred; default to no matches.
     overlaps = []
     if pending:
         return {'status': 'PR_RECONCILIATION_INCOMPLETE', 'complete': False,
-                'merged': done, 'pending': pending, 'open_pr_reviews': open_reviews,
+                'merged': done, 'pending': pending, 'open_pr_reviews': open_reviews, 'review_batches': review_batches,
                 'upstream_test_overlaps': overlaps,
                 'message': '部分PR状态同步未完成，详见pending。'}
     return {'status': 'PR_RECONCILIATION_READY', 'complete': True, 'merged': done,
-            'pending': [], 'open_pr_reviews': open_reviews, 'upstream_test_overlaps': [],
+            'pending': [], 'open_pr_reviews': open_reviews, 'review_batches': review_batches, 'upstream_test_overlaps': [],
             'message': 'PR状态同步完成。'}
+
+
+def collect_reviews(result, *, root=ROOT, reader=read_review_comments):
+    for batch in result['review_batches']:
+        snapshots = []
+        for entry in batch['open_pr_reviews']:
+            try:
+                snapshots.append(reader(Path(entry['pr_record']), root=root))
+            except RECONCILE_ERRORS as error:
+                batch['complete'] = False
+                result['pending'].append({'run_data': batch['run_data'], 'pr_record': entry['pr_record'],
+                                          'reason': str(error)})
+        batch['reviews'] = snapshots
+    if result['pending']:
+        result.update(complete=False, status='PR_RECONCILIATION_INCOMPLETE',
+                      message='部分 PR 未完成同步或评论采集，详见 pending。')
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--review-comments', type=Path, metavar='PR_JSON', help='将该 PR 的评审讨论保存到原批次目录')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--collect-reviews', action='store_true', help='定时入口：逐 PR 采集讨论，按批次交接')
+    mode.add_argument('--review-comments', type=Path, metavar='PR_JSON', help='将该 PR 的评审讨论保存到原批次目录')
     args = parser.parse_args()
     try:
         result = (read_review_comments(args.review_comments) if args.review_comments
                   else reconcile())
+        if args.collect_reviews:
+            result = collect_reviews(result)
     except Exception as error:
         print(json.dumps({'status': 'PR_RECONCILIATION_FAILED', 'error': str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1

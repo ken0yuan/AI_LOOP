@@ -6,6 +6,9 @@ from pathlib import Path
 import tempfile
 
 
+REPOSITORY_DIRS = ("torchnpu", "opplugin")
+
+
 def save(path, value):
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
@@ -51,11 +54,16 @@ def load_index(data):
             raise ValueError(f"Expected a PR list in {path}")
     else:
         entries = []
-        for receipt in sorted((data / "run_data").glob("*/pr.json")):
-            record = json.loads(receipt.read_text(encoding="utf-8-sig"))
-            entries.append({"pr_url": receipt_url(record),
-                            "run_data": receipt.parent.relative_to(data.parent).as_posix(),
-                            "pr_status": "merged" if record.get("cleanup-completed") is True else "unknown"})
+        for run in sorted((data / "run_data").glob("*")):
+            by_url = {}
+            for directory in (run, *(run / name for name in REPOSITORY_DIRS)):
+                receipt = directory / "pr.json"
+                if receipt.is_file():
+                    record = json.loads(receipt.read_text(encoding="utf-8-sig"))
+                    url = receipt_url(record)
+                    by_url[url.lower()] = {"pr_url": url, "run_data": run.relative_to(data.parent).as_posix(),
+                                           "pr_status": "merged" if record.get("cleanup-completed") is True else "unknown"}
+            entries.extend(by_url.values())
     index = {}
     for entry in entries:
         key = entry["pr_url"].lower()
@@ -70,10 +78,11 @@ def load_index(data):
     return index
 
 
-def register_receipt(run, receipt):
+def register_receipt(run, receipt, *, directory=None):
+    record_path = (directory or run) / "pr.json"
     # Standalone --source handoffs outside AI_LOOP keep their local receipt.
     if run.parent.name != "run_data" or run.parent.parent.name != "data":
-        save(run / "pr.json", receipt)
+        save(record_path, receipt)
         return
     data = run.parent.parent
     url = receipt_url(receipt)
@@ -85,7 +94,6 @@ def register_receipt(run, receipt):
             raise ValueError(f"PR already tracked in {previous['run_data']}")
         if previous and previous["pr_status"] in ("merged_pending", "merged"):
             raise ValueError(f"PR already merged: {url}")
-        record_path = run / "pr.json"
         saved = json.loads(record_path.read_text(encoding="utf-8-sig")) if record_path.exists() else {}
         if saved.get("cleanup-completed") is True:
             raise ValueError(f"PR already merged: {url}")

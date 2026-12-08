@@ -11,6 +11,7 @@ import tempfile
 
 ENVIRONMENT = ('python_version', 'chip_type', 'os', 'architecture')
 SOURCE_FIELDS = ('pytorch_source', 'torch_npu_latest_source', 'pytorch_source_commit', 'torch_npu_main_commit')
+OP_PLUGIN_FIELDS = ('op_plugin_source', 'op_plugin_commit')
 WHEEL_FIELDS = ('pytorch_version', 'pytorch_wheel', 'torch_npu_version', 'torch_npu_wheel')
 
 
@@ -27,6 +28,14 @@ def reset_environment(basic, status='NOT_READY'):
     return updated
 
 
+def reset_source_preparation(basic):
+    updated = reset_environment(basic)
+    for key in OP_PLUGIN_FIELDS:
+        updated.pop(key, None)
+    updated['preparation_status'] = 'BASIC_READY'
+    return updated
+
+
 def relative_path(path, root):
     """Serialize a filesystem path relative to the AI_LOOP project root."""
     return Path(os.path.relpath(Path(path).absolute(), Path(root).absolute())).as_posix()
@@ -35,7 +44,7 @@ def relative_path(path, root):
 def relative_metadata(value, root):
     """Keep project paths portable while leaving URLs and identities intact."""
     path_keys = {'path', 'archive', 'preparation_record', 'defaults_path',
-                 'requirements_defaults_path', 'pytorch_source', 'torch_npu_latest_source',
+                 'requirements_defaults_path', 'pytorch_source', 'torch_npu_latest_source', 'op_plugin_source',
                  'pytorch_wheel', 'torch_npu_wheel', 'last-torchnpu-wheel', 'torch_npu_source', 'basic_information', 'bin',
                  'npu_smi_log', 'cann_version_file'}
     if isinstance(value, dict):
@@ -60,8 +69,11 @@ def write_json(path, value):
 
 
 def sha256(path):
+    digest = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @contextmanager
@@ -93,6 +105,7 @@ def config_snapshot(config):
                 ('type', 'bin', 'regional_proxy_endpoint', 'endpoint') if k in transport}}
     result = {'pytorch_repo': config['pytorch_repo'], 'torch_npu_repo': config['torch_npu_repo'],
             'torch_npu_fork_repo': config.get('torch_npu_fork_repo'),
+            'op_plugin_fork_repo': config.get('op_plugin_fork_repo'),
             'obs_prefix': config['obs_prefix'], 'wheel_profiles': copy.deepcopy(config['wheel_profiles']),
             'obs': obs_snapshot(config['obs'])}
     if config.get('pytorch_source_obs_prefix'):
@@ -170,7 +183,9 @@ def state(basic, *, fixed_release=False):
               if fixed_release else SOURCE_FIELDS)
     sources = all(basic.get(k) for k in fields)
     wheels = all(basic.get(k) for k in WHEEL_FIELDS)
-    return 'INPUTS_READY' if sources and wheels else 'SOURCES_READY' if sources else 'WHEELS_READY' if wheels else 'BASIC_READY'
+    if sources and wheels and basic.get('torch_npu_commit') and all(basic.get(key) for key in OP_PLUGIN_FIELDS):
+        return 'INPUTS_READY'
+    return 'SOURCES_READY' if sources else 'WHEELS_READY' if wheels else 'BASIC_READY'
 
 
 def publish(path, basic, updates, record_updates, *, root=None):
@@ -203,6 +218,6 @@ def record_failure(path, stage, error):
     write_json(record_path, record)
     basic=json.loads(path.read_text())
     basic.pop('api_names', None)
-    basic = reset_environment(basic)
+    basic = reset_source_preparation(basic)
     basic['preparation_status']='FAILED'
     write_json(path,basic)

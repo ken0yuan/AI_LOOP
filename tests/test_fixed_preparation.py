@@ -33,7 +33,9 @@ class FixedPreparationTests(unittest.TestCase):
         self.assertEqual(state.state(task, fixed_release=True), 'WHEELS_READY')
         task.update(pytorch_source='release tree')
         self.assertEqual(state.state(task), 'WHEELS_READY')
-        self.assertEqual(state.state(task, fixed_release=True),'INPUTS_READY')
+        self.assertNotEqual(state.state(task, fixed_release=True), 'INPUTS_READY')
+        task.update(op_plugin_source='plugin', op_plugin_commit='a'*40)
+        self.assertEqual(state.state(task, fixed_release=True), 'INPUTS_READY')
         task.pop('torch_npu_commit')
         self.assertNotEqual(state.state(task, fixed_release=True),'INPUTS_READY')
 
@@ -56,18 +58,26 @@ class FixedPreparationTests(unittest.TestCase):
                   patch.object(fixed.framework,'ROOT',root),
                   patch.object(fixed,'ensure_environment',return_value=(data/'venv',{},None,wheels)),
                   patch.object(fixed.sources,'refresh_torchnpu',return_value=npu),
-                  patch.object(fixed.sources,'complete_wheel_sources',return_value={'commit':'b'*40}),
+                  patch.object(fixed.sources, 'complete_wheel_sources', return_value={
+                      'commit':'b'*40, 'op_plugin_source':str(data/'source_code/torch_npu/third_party/op-plugin'),
+                      'op_plugin_commit':'a'*40}) as complete_sources,
                   patch.object(fixed.installer,'finish_environment')):
                 fixed.prepare(path)
                 basic = json.loads(path.read_text())
                 self.assertEqual(basic['pytorch_source'], 'data/source_code/pytorch-2.15.0')
                 self.assertIsNone(basic['pytorch_source_commit'])
                 self.assertEqual(basic['pytorch_wheel_commit'], 'b'*40)
+                self.assertEqual(basic['op_plugin_source'], 'data/source_code/torch_npu/third_party/op-plugin')
+                self.assertEqual(basic['op_plugin_commit'], 'a'*40)
+                self.assertFalse(Path(wheels['torch-npu']['path']).exists())
+                self.assertEqual(complete_sources.call_args.args[0]['commit'], 'b'*40)
                 self.assertEqual(basic['preparation_status'], 'INPUTS_READY')
                 source.rename(source.with_name('pytorch-2.14.0'))
                 with self.assertRaisesRegex(ValueError, 'Missing PyTorch source directory'):
                     fixed.prepare(path)
-                self.assertEqual(json.loads(path.read_text())['preparation_status'], 'FAILED')
+                failed = json.loads(path.read_text())
+                self.assertEqual(failed['preparation_status'], 'FAILED')
+                self.assertNotIn('op_plugin_commit', failed)
 
     def test_stable_post_release_and_compatible_nightly_are_distinct(self):
         tag='cp311-cp311-manylinux_2_28_aarch64'

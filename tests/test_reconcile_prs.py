@@ -283,6 +283,102 @@ class ReconcileTests(unittest.TestCase):
             (self.root/'data/pr-tracking.json').read_text())},
             {'data/run_data/previous': 'merged', 'data/run_data/second': 'open'})
 
+    def split_receipts(self):
+        scope = json.loads(self.adapt.read_bytes())
+        scope['publish-repositories'] = ['torchnpu', 'opplugin']
+        self.adapt.write_text(json.dumps(scope))
+        record = json.loads(self.record.read_bytes())
+        self.record.unlink()
+        for slot in scope['publish-repositories']:
+            directory = self.run / slot
+            directory.mkdir()
+            (directory / 'pr.json').write_text(json.dumps(dict(record, repository='team/'+slot,
+                                                    **{'api-status':{'torch.foo':'支持'}})))
+        return self.run/'opplugin/pr.json'
+
+    def batch_view(self, record, plugin_state='open'):
+        remote = copy.deepcopy(self.remote)
+        repo = record['repository']
+        remote['base']['repo']['full_name'] = repo
+        remote['state'] = plugin_state if repo.endswith('opplugin') else 'open'
+        remote['merged'] = not repo.endswith('opplugin') or plugin_state == 'merged'
+        return remote
+
+    def test_two_receipts_close_only_after_both_merge(self):
+        plugin = self.split_receipts()
+        initial = self.rows(), self.mapping.read_bytes()
+        for state in ('open', 'closed'):
+            result = script.reconcile(root=self.root, viewer=lambda r:self.batch_view(r,state))
+            self.assertTrue(result['complete'],result)
+            self.assertEqual((self.rows(),self.mapping.read_bytes()), initial)
+            self.assertEqual(result['merged'], [])
+            if state == 'open':
+                group, = result['review_batches']
+                self.assertEqual(len(group['prs']),2)
+                self.assertEqual(group['open_pr_reviews'][0]['run_id'],self.run.name)
+                with patch.object(script, 'view_pr', side_effect=self.batch_view), patch.object(
+                        script.subprocess,'check_output',return_value='[]'):
+                    result = script.read_review_comments(plugin,root=self.root)
+                self.assertEqual(self.root/result['review_file'], plugin.with_name('pr-review-comments.json'))
+        actual_write = script.write_json
+        def interrupt(path, value):
+            if path == plugin and value.get('cleanup-completed'):
+                raise OSError('interrupted')
+            actual_write(path,value)
+        with patch.object(script,'write_json',side_effect=interrupt):
+            interrupted = script.reconcile(root=self.root,viewer=lambda r:self.batch_view(r,'merged'))
+            self.assertFalse(interrupted['complete'])
+            self.assertEqual(interrupted['merged'], [])
+        result = script.reconcile(root=self.root,viewer=lambda r:self.fail('already reconciled'))
+        self.assertTrue(result['complete'],result)
+        self.assertTrue(json.loads(plugin.read_bytes())['cleanup-completed'])
+
+    def test_missing_sibling_and_conflicting_snapshots_hold_the_batch(self):
+        plugin = self.split_receipts()
+        record = json.loads(plugin.read_bytes())
+        plugin.unlink()
+        before = self.rows(),self.mapping.read_bytes()
+        result = script.reconcile(root=self.root,viewer=self.batch_view)
+        self.assertTrue(result['complete'],result)
+        self.assertEqual((self.rows(),self.mapping.read_bytes()),before)
+        record['api-status'] = {'torch.alias':'待适配'}
+        pr_tracking.register_receipt(self.run,record,directory=plugin.parent)
+        result = script.reconcile(root=self.root,viewer=lambda r:self.batch_view(r,'merged'))
+        self.assertFalse(result['complete'])
+        self.assertIn('冲突',result['pending'][0]['reason'])
+        self.assertEqual((self.rows(),self.mapping.read_bytes()),before)
+
+    def test_multiple_runs_group_all_prs_and_isolate_remote_timeout(self):
+        self.split_receipts()
+        other = self.run.parent/'other'
+        other.mkdir()
+        record = json.loads((self.run/'torchnpu/pr.json').read_bytes())
+        (other/'pr.json').write_text(json.dumps(dict(record,number=2)))
+        def view(r):
+            remote = self.batch_view(r)
+            remote.update(number=r['number'], merged=False)
+            return remote
+        result = script.reconcile(root=self.root, viewer=view)
+        self.assertEqual({g['run_data']:len(g['prs']) for g in result['review_batches']},
+                         {'data/run_data/previous':2,'data/run_data/other':1})
+        def read_one(path, *, root):
+            if path.parent.name == 'torchnpu':
+                raise OSError('unavailable')
+            return {'pr_record':str(path), 'candidate_count':0}
+        collected = script.collect_reviews(result,root=self.root,reader=read_one)
+        groups = {batch['run_data']:batch for batch in collected['review_batches']}
+        self.assertFalse(groups['data/run_data/previous']['complete'])
+        self.assertEqual(len(groups['data/run_data/previous']['reviews']),1)
+        self.assertTrue(groups['data/run_data/other']['complete'])
+        self.assertEqual(groups['data/run_data/other']['reviews'][0]['candidate_count'],0)
+        def flaky(r):
+            if r['number'] == 2:
+                raise subprocess.TimeoutExpired('view',90)
+            return view(r)
+        result = script.reconcile(root=self.root,viewer=flaky)
+        self.assertFalse(result['complete'])
+        self.assertEqual([g['run_data'] for g in result['review_batches']],['data/run_data/previous'])
+
     def test_merge_cleanup_is_idempotent(self):
         self.merge_upstream()
         receipt = json.loads(self.record.read_text())

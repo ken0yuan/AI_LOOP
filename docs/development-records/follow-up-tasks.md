@@ -1,6 +1,6 @@
 # 后续任务
 
-共 18 项，编号沿用原清单。状态于 2026-12-07 对照服务器现行 Skill 文档和脚本更新。已落地项按已有交付范围记录，剩余工作单列。
+共 19 项，编号沿用原清单。状态于 2026-12-07 对照服务器现行 Skill 文档和脚本更新。已落地项按已有交付范围记录，剩余工作单列。
 
 本轮以[四类 API 建设](../pytorch-2.16-new-209-api-classification.md#216-优先建设建议)为主。Skill 侧优先做 **16 op-plugin 源码对齐**和 **15 缺失败证据先补测**。**12、14** 按实际批次需要安排。
 
@@ -9,7 +9,7 @@
 | 待开发 | 16 op-plugin 源码与提交交接；15 缺失败证据的待适配项分流；12 非 API PR 收尾；14 开发中追加依赖 API；17 独立准备 nightly 源码与 GitHub 可达性 |
 | 已有主流程，待收尾 | 04 执行证据与回填；13 用例审核及 GPU 验收；11 独立 PR 跟进 Skill；01 规则唯一维护位置 |
 | 已落地 | 06 用例验收前置；07 PR 双端结果格式；03 待适配项交接；08 按需交接；10 发布续跑 |
-| 暂缓 | 02 原批拆成多个 PR；05 nightly 小批任务与全量维护拆分；09 跨机器整批恢复；18 已有适配转实现评审 |
+| 暂缓 | 02 原批拆成多个 PR；05 nightly 小批任务与全量维护拆分；09 跨机器整批恢复；18 已有适配转实现评审、19 仅 NPU 任务的验收范围 |
 
 ## 待开发
 
@@ -17,11 +17,13 @@
 
 **本轮优先。** 先把 wheel 对应的 torch_npu 提交、op-plugin 子模块提交、实际检出的源码和交接字段对齐，再用固定版与 nightly 切换验收。
 
-1. **Step 0 准备源码。** 固定版和 nightly 在检出 wheel 对应的 torch_npu 提交后，按该提交记录的 `third_party/op-plugin` 子模块指针拉取源码。核对插件实际 HEAD 后，将 `op_plugin_source` 和 `op_plugin_commit` 写入 `basic_information.json`，作为本批 wheel 的源码基线。同步前直接检查插件工作树，保留本地修改。涉及 `scripts/fetch_latest_sources.py`、`scripts/fetch_nightly_wheels.py` 和 `scripts/preparation_state.py`。
-2. **Step 3 对齐开发分支。** 在 `scripts/prepare_development_branch.py` 完成开发分支切换与合并后，按最终父仓 HEAD 再次同步插件。核对成功后，将开发用的插件 SHA 写入 `adapt-information.json` 的 `git-control.op-plugin-commit`，再返回 `BRANCH_READY`。
-3. **Step 4 交接给子代理。** 更新 `steps/step4-subagent_development.md` 的源码交接表，向 `api-adaptation` 提供插件路径、wheel 基线 SHA 和开发 SHA。调用链进入 op-plugin 时按开发 SHA 定位实现；修改插件后记录实际改动和用于验证的 torch-npu wheel。
+1. **Step 0 准备源码。** 固定版和 nightly 在检出 wheel 对应的 torch_npu 提交后，按该提交记录的 `third_party/op-plugin` 子模块指针拉取源码。同时刷新插件的 `upstream` 默认分支和对应本地主线，供后续开发使用。核对插件实际 HEAD 后，将 `op_plugin_source` 和 `op_plugin_commit` 写入 `basic_information.json`，作为本批 wheel 的源码基线。同步前直接检查插件工作树，保留本地修改。涉及 `scripts/fetch_latest_sources.py`、`scripts/fetch_nightly_wheels.py` 和 `scripts/preparation_state.py`。
+2. **Step 3 记录插件开发源码。** 两仓首次准备完成时，将本批开发前的插件分支 HEAD 写入 `adapt-information.json` 的 `git-control.op-plugin-commit`。同批续跑沿用这个比较起点，分发时另行核对当前 HEAD。torch_npu 和 op-plugin 共用 `data/branch-mapping.json`。
+3. **Step 4 交接给子代理。** 更新 `steps/step4-subagent_development.md` 的源码交接表，向 `api-adaptation` 提供插件路径、wheel 基线 SHA 和开发 SHA。调用链进入 op-plugin 时按开发 SHA 定位实现；修改插件后记录实际改动和用于验证的 torch-npu wheel。进入 Step 4.2 并满足发布条件后，将插件开发分支推送到 op-plugin 的 `origin`。
 
-验收时在同一工作区依次切换 nightly、2.15、nightly，检查每次准备的插件都匹配本批 wheel。进入开发后，核对最终开发分支记录的插件指针、插件实际 HEAD 和交给子代理的 SHA 三者一致。
+验收时在同一工作区依次切换 nightly、2.15、nightly，检查每次准备的插件都匹配本批 wheel。首次分发时核对插件开发分支的 HEAD 与开发基线一致。提交本批插件改动后重跑 Step 3，确认分发使用当前提交，Step 4 从原基线仍能查到本批改动。
+
+- [ ] 同批撤回单个 API 时，在 api-adaptation 中复核该 API 的 op-plugin 改动，清理仅为该 API 编写的代码，保留其余 API 共用的部分。
 
 ### 任务15：Step 0 将缺少失败证据的待适配项转去补用例
 
@@ -74,6 +76,8 @@
 ### 任务11：独立PR持续跟进skill，定时处理评审与合入收尾
 
 **定时跟进已落地。** AI_LOOP Step 0.1 的定时入口已能读取开放 PR、采集新意见、转给 Step 5 处理，并同步合入状态。原要求中的独立 Skill 及收尾职责迁移还待做。见[定时跟进流程](../../steps/step0.1-pr_reconciliation.md)。
+
+- [ ] 双 PR 批次中，若一仓已合入，另一仓的评审又要求修改已合入仓的代码，后续需确定修复 PR 如何关联原 run，以及 Step 0.1 何时回填数据库。
 
 后续由外部定时器按可配置固定间隔触发独立skill；例如30分钟仅是候选频率，实际频率待用户确定，不在本次创建定时任务。每轮扫描每份run_data中的发布记录，识别未收尾PR；没有PR的任务跳过，已收尾任务不重复处理。发现重复记录时按平台、目标仓库及PR编号识别同一个PR，同时保留各批任务归属。
 
@@ -212,6 +216,10 @@ AI_LOOP已有按需读取、主控无需预读下游规则的说明，但本次�
 派发前或提交 PR 前，按 API 正名、目标版本和具体调用场景核对已有提交或开放 PR。确认覆盖本次任务时，沿用 Step 3.1 复核已有实现的思路、版本兼容和回归用例。已覆盖的场景结束重复开发，仍缺的场景继续适配。
 
 验收重点：评审指向已有 PR 或提交，说明覆盖范围和可复现的问题；已有测试证据按验证时的源码和用例核对后引用。先生成本地 review，经确认后可在原 PR 上提交；已合入的实现按合入提交留存评审结论。
+
+### 任务19：按任务指定的设备范围验收仅 NPU 的任务
+
+当前批次默认需要 GPU 对照。后续在调用方明确指定仅 NPU 时，将设备范围交给 api-adaptation Step 1 的状态登记脚本。验收时，同一份合格的 NPU 结果在仅 NPU 任务中可直接按原规则分流，默认双端任务缺少对应 GPU 请求时仍进入 Step 1.1。见 [Step 1](../../../api-adaptation/steps/step1-testcase_validation.md)。
 
 ## 长期目标备注
 

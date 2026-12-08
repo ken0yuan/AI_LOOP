@@ -73,15 +73,17 @@ wheel 压缩包在临时目录下载、解压和校验，解出的 `.whl` 文件
 
 - **Nightly** 由 `fetch_nightly_wheels.py` 从原有 OBS 目录选择配套 wheel 和对应提交的 PyTorch 源码归档。校验后将 PyTorch 源码放入 `data/source_code/pytorch/`。
 - **固定版本** 按实际 torch 发行版本找到 `data/source_code/pytorch-<完整发行版本>/`，将目录写入 `pytorch_source`。例如，`2.15.0+cpu` 使用 `data/source_code/pytorch-2.15.0/`。
-- **两种任务** 都从 GitCode 主仓更新 torch-npu 主线，再按所选 wheel 或已安装 torch-npu 的构建提交检出。源码路径和实际提交沿用既有字段。
+- **两种任务** 都同步 torch_npu 和 op-plugin 的主线。每个仓库都从自己的 `upstream` 拉取默认分支，将本地同名主线和个人仓 `origin` 的同名主线更新到该提交。torch_npu 工作树检出到所选 wheel 或已安装构建对应的提交。`data/source_code/torch_npu/third_party/op-plugin` 工作树检出到该提交记录的子模块指针。两仓同步成功且插件 HEAD 核对一致后，将 `op_plugin_source` 和 `op_plugin_commit` 写入 `basic_information.json`，再标记输入就绪。
 
 固定版本由其独立脚本完成环境核验并进入 Step 0.1。Nightly 取得安装包和源码后进入[安装环境](#安装环境)。
 
 ### 源码仓库远端约定
 
-`preparation_config.torch_npu_repo`始终是主仓地址，Git远端名为`upstream`，拉取主线和wheel提交均使用该远端。新克隆使用`--origin upstream`；旧仓库若将同一主仓配置为`origin`，更新时将其改名为`upstream`并保留引用。
+torch_npu 和 op-plugin 统一使用 `upstream` 拉取主仓源码，使用 `origin` 指向个人仓。torch_npu 的主仓配置来自 `preparation_config.torch_npu_repo`，op-plugin 的主仓配置来自本次 torch_npu 提交的 `.gitmodules`。旧仓库若把主仓配置为 `origin`，更新时将它改名为 `upstream` 并保留引用。
 
-`api-defaults.json.torch_npu_fork_repo`默认是`https://gitcode.com/ken0yuan/pytorch.git`，保存到本次`preparation_config`后配置为fork远端`origin`；主仓仍为`https://gitcode.com/Ascend/pytorch.git`，配置为`upstream`。拉主线使用主仓，开发分支后续push到fork。已有origin与指定fork不一致时停止，不覆盖已有远端。Step 4.1在开发前向主仓提issue；Step 4.2 在满足 Step 4 的适配或补测 PR 发布条件后提交代码、push 到 fork 并向主仓提 PR，本步不执行这些操作。
+两个个人仓的默认值由 `api-defaults.json` 中的 `torch_npu_fork_repo` 和 `op_plugin_fork_repo` 指定，并保存到本次 `preparation_config`。已有远端与本次配置冲突时，保留现有配置并停止。
+
+Step 0 仅向每个 `origin` 推送对应的主线。个人仓缺少该主线时创建，已有主线时只做快进更新。本地有未提交改动、主线发生分叉或推送失败时，保留已有工作，处理原因后重试。Step 4.2 将需要发布的开发分支推送到对应仓库的 `origin`，issue 和 PR 面向该仓库的 `upstream`。
 
 ## 安装环境
 
@@ -115,6 +117,8 @@ AI_LOOP/
   api-defaults.json                          API任务默认环境与源码/下载配置
   data/
     source_code/                             共享 PyTorch / torch-npu 源码缓存
+      torch_npu/                              torch_npu 源码工作树
+        third_party/op-plugin/                随本批 wheel 对齐的 op-plugin 子模块
     wheels/                                  共享框架 wheel 缓存
     venv/torch-<PyTorch版本>/python-<Python版本>/  固定版本环境
     venv/python-<完整版本>/                    nightly 环境
@@ -126,11 +130,11 @@ AI_LOOP/
       CI_result.json                         按需：结构化测试结果
 ```
 
-源码和 wheel 不复制进单次任务目录。Nightly 的 PyTorch 源码放在`data/source_code/pytorch/`，获取时校验新源码后删除旧内容并替换；torch-npu 固定使用`data/source_code/torch_npu/`，在原仓库更新实际主线，当前为`master`，随后在同一目录切换到 wheel 对应提交。Step 0 下载的基线包平铺在 `data/wheels/`，同名文件校验后替换。开发阶段的构建包单独归档到 `data/wheels/builds/<run-id>/<sha256>/`。实际使用的包以 `basic_information.json` 中的路径为准。
+源码和 wheel 不复制进单次任务目录。Nightly 的 PyTorch 源码放在`data/source_code/pytorch/`，获取时校验新源码后删除旧内容并替换；torch-npu 固定使用`data/source_code/torch_npu/`，在原仓库更新实际主线，当前为`master`，随后在同一目录切换到 wheel 对应提交。op-plugin 工作树跟随这个提交记录的子模块指针。Step 0 下载的基线包平铺在 `data/wheels/`，同名文件校验后替换。开发阶段的构建包单独归档到 `data/wheels/builds/<run-id>/<sha256>/`。实际使用的包以 `basic_information.json` 中的路径为准。
 
 ### 1. basic_information.json（必需）
 
-UTF-8 JSON对象，由准备、源码、wheel和安装脚本依次补写。复用已有 venv 时沿用既有字段，环境版本取自实际导入结果。以下为准备 wheel 并安装时的状态流转。初始`preparation_status`为`BASIC_READY`，准备源码后为`SOURCES_READY`；安装包和源码版本全部准备好后，变为`INPUTS_READY`。安装脚本继续向同一文件补入环境路径，将`environment_status`设为`ENV_READY`；此时Step 0完成。
+UTF-8 JSON对象，由准备、源码、wheel和安装脚本依次补写。复用已有 venv 时沿用既有字段，环境版本取自实际导入结果。以下为准备 wheel 并安装时的状态流转。初始 `preparation_status` 为 `BASIC_READY`。Nightly 的 PyTorch 源码和 torch_npu 主线准备后可进入 `SOURCES_READY`。配套 wheel、torch_npu 检出提交和 op-plugin 源码基线全部核对完成后，进入 `INPUTS_READY`。安装脚本继续向同一文件补入环境路径，将`environment_status`设为`ENV_READY`；此时Step 0完成。
 
 | 字段 | 内容 |
 |---|---|
@@ -143,13 +147,16 @@ UTF-8 JSON对象，由准备、源码、wheel和安装脚本依次补写。复�
 | `pytorch_source` | 本次 PyTorch 源码目录。nightly 使用 OBS 配套目录，固定版本使用对应的发行版本目录 |
 | `pytorch_source_commit` | nightly 的 OBS 源码对象提交前缀；固定版本留空 |
 | `torch_npu_latest_source` | 固定为`data/source_code/torch_npu`，准备仓库后在同一目录切换到本次wheel对应提交 |
+| `op_plugin_source` | 插件源码相对路径，固定为 `data/source_code/torch_npu/third_party/op-plugin` |
+| `preparation_config.op_plugin_fork_repo` | 从 `api-defaults.json` 保存到任务的默认个人仓地址，用于配置插件的 `origin` |
 | `pytorch_version` | 本次实际使用的 PyTorch 版本 |
 | `pytorch_wheel` | 本次选定的具体文件，如`data/wheels/torch-<版本>-<标签>.whl` |
 | `torch_npu_version` | 本次实际使用的 torch-npu 版本 |
 | `torch_npu_wheel` | 本次选定的具体文件，如`data/wheels/torch_npu-<版本>-<标签>.whl` |
 | `last-torchnpu-wheel` | 本批最新的 torch-npu wheel 路径。初值与 `torch_npu_wheel` 相同，源码重新构建成功后由构建方更新；原始包路径另存于 `torch_npu_wheel`。 |
 | `torch_npu_commit` | 本次torch-npu源码对应的提交，由配套wheel取得，用于定位本次源码版本 |
-| `preparation_status` | 当前准备状态；源码和wheel补齐后为`INPUTS_READY` |
+| `op_plugin_commit` | 本批 wheel 对应的插件基线 SHA，从 `torch_npu_commit` 的子模块指针取得，并与插件实际 HEAD 核对 |
+| `preparation_status` | 当前准备状态。配套 wheel 和源码核对齐全时为 `INPUTS_READY`，包括已核对的插件路径和基线 SHA |
 | `environment_status` | 环境状态：`NOT_READY`、`INSTALLING`、`ENV_READY`或`FAILED` |
 | `python` | 安装并验证后的解释器路径，如`data/venv/torch-<PyTorch版本>/python-<Python版本>/bin/python` |
 | `venv` | 本次使用的虚拟环境目录，如`data/venv/torch-<PyTorch版本>/python-<Python版本>` |

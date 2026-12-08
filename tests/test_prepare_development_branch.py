@@ -26,12 +26,23 @@ class DevelopmentBranchTests(unittest.TestCase):
         self.g('clone', str(self.origin), str(self.seed), repo=self.root)
         self.identity(self.seed)
         (self.seed / 'shared.txt').write_text('base\n')
+        self.plugin_upstream = self.root / 'plugin-upstream'
+        self.g('init', '-b', 'main', str(self.plugin_upstream), repo=self.root)
+        self.identity(self.plugin_upstream)
+        (self.plugin_upstream / 'kernel.txt').write_text('wheel\n')
+        self.plugin_pin = self.commit(self.plugin_upstream, 'wheel plugin')
+        self.g('-c', 'protocol.file.allow=always', 'submodule', 'add', str(self.plugin_upstream),
+               'third_party/op-plugin', repo=self.seed)
         self.commit(self.seed, 'initial')
         self.g('push', 'origin', 'master', repo=self.seed)
         self.g('clone', '--bare', str(self.origin), str(self.fork), repo=self.root)
         self.g('clone', '--single-branch', '--origin', 'upstream', str(self.origin), str(self.repo), repo=self.root)
         self.g('remote', 'add', 'origin', str(self.fork))
         self.identity(self.repo)
+        self.g('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init')
+        self.plugin = self.repo / 'third_party/op-plugin'
+        self.identity(self.plugin)
+        self.g('remote', 'rename', 'origin', 'upstream', repo=self.plugin)
         self.g('checkout', '--detach', repo=self.repo)
         self.mapping = self.root / 'data/branch-mapping.json'
         step3.write_json(self.mapping, {'nightly': {}})
@@ -58,7 +69,8 @@ class DevelopmentBranchTests(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         basic = directory / 'basic_information.json'
         step3.write_json(basic, {'torch_npu_latest_source': 'data/source_code/torch_npu',
-                                 'torch_npu_commit': 'wheel-identity-must-stay'})
+                                 'op_plugin_source': 'data/source_code/torch_npu/third_party/op-plugin',
+                                 'op_plugin_commit': self.plugin_pin, 'torch_npu_commit': 'wheel-identity-must-stay'})
         step3.write_json(directory / 'adapt-information.json', {
             'task-branches': ['adapt-' + api for api in apis], 'unrelated': 'preserve'})
         return basic
@@ -86,10 +98,177 @@ class DevelopmentBranchTests(unittest.TestCase):
         # Completed work is already present in this agent's local repository.
         self.g('fetch', '--no-tags', 'origin', '+refs/heads/' + branch + ':refs/remotes/origin/' + branch)
         self.g('branch', '--no-track', branch, 'refs/remotes/origin/' + branch)
+        self.g('branch', '--no-track', branch, 'main', repo=self.plugin)
         return commit
 
     def record(self, **mapping):
         step3.write_json(self.mapping, {'nightly': mapping})
+
+    def test_missing_plugin_checkout_cannot_publish_or_resume_ready(self):
+        basic = self.task('A', 'B')
+        initial = self.mapping.read_bytes()
+        self.plugin.rename(self.root / 'offline-plugin')
+        with self.assertRaisesRegex(ValueError, 'op-plugin repository is missing'):
+            self.run_step3(basic)
+        self.assertEqual(self.mapping.read_bytes(), initial)
+        self.assertEqual(self.g('branch', '--show-current'), '')
+        (self.root / 'offline-plugin').rename(self.plugin)
+        branch = self.run_step3(basic)['development-branch']
+        published = self.mapping.read_bytes()
+        self.plugin.rename(self.root / 'offline-plugin')
+        for run in (basic, self.task('B', run='other')):
+            with self.assertRaisesRegex(ValueError, 'op-plugin repository is missing'):
+                self.run_step3(run)
+            self.assertEqual(self.mapping.read_bytes(), published)
+        self.assertEqual(self.adapt(basic)['git-control']['status'], 'FAILED')
+        (self.root / 'offline-plugin').rename(self.plugin)
+        self.assertEqual(self.run_step3(basic)['development-branch'], branch)
+
+    def test_legacy_torch_mapping_starts_plugin_at_current_mainline(self):
+        self.source_branch('legacy')
+        self.g('branch', '-d', 'legacy', repo=self.plugin)
+        self.record(**{'adapt-A': 'legacy'})
+        self.assertTrue(self.run_step3(self.task('A', run='lookup'))['stop-task'])
+        self.g('checkout', 'main', repo=self.plugin)
+        (self.plugin / 'kernel.txt').write_text('updated mainline')
+        latest = self.commit(self.plugin, 'updated mainline')
+        self.g('update-ref', 'refs/remotes/upstream/main', latest, repo=self.plugin)
+        basic = self.task('A', 'B')
+        branch = self.run_step3(basic)['development-branch']
+        self.assertEqual(self.g('branch', '--show-current', repo=self.plugin), branch)
+        self.assertEqual(self.adapt(basic)['git-control']['op-plugin-commit'], latest)
+        self.assertEqual(step3.read_object(self.mapping)['nightly'], {'adapt-A': 'legacy', 'adapt-B': branch})
+
+    def test_step42_release_preserves_inherited_code_for_next_batch_and_resume(self):
+        from publish_pr import release_unused_plugin_branch
+        self.source_branch('previous')
+        self.g('checkout', 'previous', repo=self.plugin)
+        (self.plugin / 'kernel.txt').write_text('previous plugin work')
+        inherited = self.commit(self.plugin, 'previous plugin work')
+        self.record(**{'adapt-A': 'previous'})
+        basic = self.task('A', 'B')
+        branch = self.run_step3(basic)['development-branch']
+        adapt = self.adapt(basic)
+        adapt['publish-repositories'] = ['torchnpu']
+        step3.write_json(basic.with_name('adapt-information.json'), adapt)
+        release_unused_plugin_branch(basic.parent, self.repo, branch)
+        self.assertFalse(step3.has_local_branch(step3.refs(self.plugin), branch))
+        next_run = self.task('B', 'C', run='next')
+        self.run_step3(next_run)
+        self.assertEqual(self.adapt(next_run)['git-control']['op-plugin-commit'], inherited)
+        self.assertEqual(self.g('show', 'HEAD:kernel.txt', repo=self.plugin), 'previous plugin work')
+        self.assertEqual(self.run_step3(basic)['development-branch'], branch)
+        self.assertEqual(self.g('rev-parse', 'HEAD', repo=self.plugin), inherited)
+        self.assertNotIn('released-commit', self.adapt(basic)['git-control']['op-plugin'])
+
+    def test_missing_mapped_plugin_branch_is_reported_without_replacement(self):
+        first = self.task('A')
+        branch = self.run_step3(first)['development-branch']
+        self.g('checkout', '--detach', repo=self.plugin)
+        self.g('branch', '-D', branch, repo=self.plugin)
+        before = self.mapping.read_bytes()
+        for basic in (self.task('A', run='existing'), self.task('A', 'C', run='mixed'), first):
+            with self.assertRaisesRegex(ValueError, 'op-plugin: mapped development branch is missing: ' + branch):
+                self.run_step3(basic)
+            self.assertEqual(self.mapping.read_bytes(), before)
+            self.assertFalse(step3.has_local_branch(step3.refs(self.plugin), branch))
+
+    def test_wheel_gitlink_difference_prepares_and_dispatches_both_heads(self):
+        import dispatch_adaptation_tasks as dispatcher
+        wheel_parent = self.g('rev-parse', 'HEAD')
+        (self.plugin_upstream / 'kernel.txt').write_text('new parent pin\n')
+        pointer = self.commit(self.plugin_upstream, 'plugin for latest parent')
+        seed_plugin = self.seed / 'third_party/op-plugin'
+        self.g('fetch', 'origin', repo=seed_plugin)
+        self.g('checkout', '--detach', pointer, repo=seed_plugin)
+        main = self.commit(self.seed, 'advance parent pointer')
+        self.g('push', 'origin', 'master', repo=self.seed)
+        self.g('fetch', '--no-recurse-submodules', 'upstream')
+        self.g('branch', '-f', 'master', 'upstream/master')
+        (self.plugin_upstream / 'kernel.txt').write_text('latest plugin main\n')
+        latest = self.commit(self.plugin_upstream, 'plugin main beyond parent pointer')
+        self.g('fetch', 'upstream', repo=self.plugin)
+        self.g('branch', '-f', 'main', 'upstream/main', repo=self.plugin)
+        self.assertEqual(self.g('rev-parse', 'HEAD'), wheel_parent)
+        self.assertEqual(self.g('rev-parse', 'HEAD', repo=self.plugin), self.plugin_pin)
+        self.assertEqual(self.g('status', '--porcelain'), '')
+        basic = self.task('A', 'B')
+        before = basic.read_bytes()
+        branch = self.run_step3(basic)['development-branch']
+        for tree, expected in ((self.repo, main), (self.plugin, latest)):
+            self.assertEqual(self.g('branch', '--show-current', repo=tree), branch)
+            self.assertEqual(self.g('rev-parse', 'HEAD', repo=tree), expected)
+        self.assertIn('third_party/op-plugin', self.g('status', '--porcelain'))
+        control = self.adapt(basic)['git-control']
+        self.assertEqual((control['head-commit'], control['op-plugin-commit']), (main, latest))
+        self.assertEqual(step3.read_object(self.mapping)['nightly'], dict.fromkeys(['adapt-A', 'adapt-B'], branch))
+        self.assertEqual(self.run_step3(basic)['development-branch'], branch)
+        self.assertEqual(dispatcher.dispatch(basic, basic.parent/'adapt-information.json',
+                                            root=self.root)['status'], 'DISPATCH_READY')
+        self.assertEqual(basic.read_bytes(), before)
+        self.g('add', 'third_party/op-plugin')
+        with self.assertRaisesRegex(ValueError, 'staged'):
+            self.run_step3(self.task('C', run='new'))
+        self.assertNotIn('adapt-C', step3.read_object(self.mapping)['nightly'])
+
+    def test_retry_keeps_plugin_baseline_while_dispatch_uses_current_commit(self):
+        import dispatch_adaptation_tasks as dispatcher
+        self.source_branch('previous')
+        self.g('checkout', 'previous', repo=self.plugin)
+        (self.plugin / 'inherited.txt').write_text('previous work')
+        inherited = self.commit(self.plugin, 'inherited plugin change')
+        self.record(**{'adapt-A': 'previous'})
+        basic = self.task('A', 'B')
+        branch = self.run_step3(basic)['development-branch']
+        control = self.adapt(basic)['git-control']
+        self.assertEqual(control['op-plugin-commit'], inherited)
+        (self.plugin / 'this-batch.txt').write_text('new work')
+        developed = self.commit(self.plugin, 'implement B')
+        adapt_path = basic.with_name('adapt-information.json')
+        with self.assertRaisesRegex(ValueError, 'op-plugin branch or commit changed'):
+            dispatcher.dispatch(basic, adapt_path, root=self.root)
+        self.assertEqual(self.run_step3(basic)['development-branch'], branch)
+        control = self.adapt(basic)['git-control']
+        self.assertEqual(control['op-plugin']['head-commit'], developed)
+        self.assertEqual(control['op-plugin-commit'], inherited)
+        self.assertEqual(self.g('diff', '--name-only', control['op-plugin-commit'], 'HEAD',
+                                repo=self.plugin), 'this-batch.txt')
+        self.assertEqual(dispatcher.dispatch(basic, adapt_path, root=self.root)['status'], 'DISPATCH_READY')
+
+    def test_plugin_merge_conflict_resumes_before_shared_mapping_is_published(self):
+        for name in ('left', 'right'):
+            self.source_branch(name)
+            self.g('checkout', name, repo=self.plugin)
+            (self.plugin / 'kernel.txt').write_text(name)
+            self.commit(self.plugin, name)
+        self.record(**{'adapt-A': 'left', 'adapt-B': 'right'})
+        basic = self.task('A', 'B', 'C')
+        before = self.mapping.read_bytes()
+        result = self.run_step3(basic)
+        self.assertEqual((result['status'], result['conflict-repository']), ('MERGE_CONFLICT', 'op-plugin'))
+        branch = result['development-branch']
+        self.assertEqual(self.mapping.read_bytes(), before)
+        self.assertEqual(self.g('branch', '--show-current'), branch)
+        self.assertEqual(self.run_step3(basic)['status'], 'MERGE_CONFLICT')
+        (self.plugin / 'kernel.txt').write_text('resolved')
+        self.g('add', 'kernel.txt', repo=self.plugin)
+        self.g('-c', 'core.editor=true', 'merge', '--continue', repo=self.plugin)
+        ready = self.run_step3(basic)
+        self.assertEqual((ready['status'], ready['development-branch']), ('BRANCH_READY', branch))
+        self.assertEqual(step3.read_object(self.mapping)['nightly'], {'adapt-A':'left','adapt-B':'right','adapt-C':branch})
+        for name in ('left', 'right'):
+            self.assertTrue(step3.ancestor(self.plugin, name))
+
+    def test_dirty_plugin_is_preserved_even_if_parent_ignores_it(self):
+        self.g('config', 'submodule.third_party/op-plugin.ignore', 'all')
+        (self.plugin / 'local-work').write_text('keep')
+        basic = self.task('A')
+        before = self.mapping.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'op-plugin has uncommitted/untracked'):
+            self.run_step3(basic)
+        self.assertEqual(self.mapping.read_bytes(), before)
+        self.assertEqual((self.plugin / 'local-work').read_text(), 'keep')
+        self.assertEqual(self.g('branch', '--show-current'), '')
 
     def test_versions_separate_same_task_and_keep_legacy_nightly_branch(self):
         task = 'adapt-torch.abs'
@@ -117,13 +296,13 @@ class DevelopmentBranchTests(unittest.TestCase):
         original = step3.git
         def observing(repo, *args, **kwargs):
             if args and args[0] == 'checkout':
-                calls.append(args)
+                calls.append(repo)
             return original(repo, *args, **kwargs)
         with patch.object(step3, 'git', side_effect=observing):
             result = self.run_step3(basic)
         branch = result['development-branch']
         self.assertRegex(branch, r'^adapt-nightly-set-[0-9a-f]{12}$')
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls, [self.repo, self.plugin])
         self.assertEqual(step3.read_object(self.mapping)['nightly'], {
             'adapt-Tensor.foo': branch, 'adapt-Tensor.bar': branch})
         self.assertEqual(self.adapt(basic)['task-branches'], ['adapt-Tensor.foo', 'adapt-Tensor.bar'])
@@ -384,12 +563,12 @@ class DevelopmentBranchTests(unittest.TestCase):
         checkouts = []
         def observing(repo, *args, **kwargs):
             if args and args[0] == 'checkout':
-                checkouts.append(args)
+                checkouts.append(repo)
             return original(repo, *args, **kwargs)
         basic = self.task('Tensor.foo')
         with patch.object(step3, 'git', side_effect=observing):
             self.run_step3(basic)
-        self.assertEqual(len(checkouts), 1)
+        self.assertEqual(checkouts, [self.repo, self.plugin])
         self.assertNotEqual(self.g('branch', '--show-current'), 'master')
 
     def test_local_master_commits_are_never_overwritten(self):
@@ -413,7 +592,8 @@ class DevelopmentBranchTests(unittest.TestCase):
         import fetch_latest_sources as sources
         self.g('remote', 'remove', 'origin')
         self.g('remote', 'rename', 'upstream', 'origin')
-        sources.refresh_torchnpu(str(self.origin), self.root / 'source.log', data_root=self.root / 'data')
+        with self.assertRaisesRegex(ValueError, 'personal origin'):
+            sources.refresh_torchnpu(str(self.origin), self.root / 'source.log', data_root=self.root / 'data')
         self.assertEqual(self.g('remote'), 'upstream')
         self.assertEqual(self.g('remote', 'get-url', 'upstream'), str(self.origin))
 

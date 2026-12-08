@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace fixed PyTorch sources from OBS and pull torch-npu's actual mainline."""
+"""Prepare PyTorch sources and sync the torch-npu and op-plugin mainlines."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -12,10 +12,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from preparation_state import locked, load_basic, require_nightly_task, task_config, publish, record_failure, sha256, write_json, relative_path, relative_metadata, WHEEL_FIELDS, reset_environment
+from preparation_state import locked, load_basic, require_nightly_task, task_config, publish, record_failure, sha256, write_json, relative_path, relative_metadata, WHEEL_FIELDS, reset_source_preparation
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT/'data'
+OP_PLUGIN_PATH = Path('third_party/op-plugin')
 
 
 def command(argv, log, *, check=True):
@@ -107,6 +108,126 @@ def replace_pytorch(config, selection, downloader, log, *, data_root):
         return result
 
 
+def require_clean_source(repo, log):
+    # The gitlink may differ after a version switch or an interrupted preparation.
+    # Inspect its index entry and worktree separately from the parent status.
+    def git(*args, check=True):
+        return command(['git', '-C', repo, *args], log, check=check)
+
+    if git('status', '--porcelain', '--', '.', f':(exclude){OP_PLUGIN_PATH.as_posix()}').stdout.strip():
+        raise ValueError('torch-npu has local changes (uncommitted/untracked); preserving them')
+    gitlink_diff = git('diff', '--cached', '--quiet', '--ignore-submodules=none',
+                       '--', OP_PLUGIN_PATH, check=False)
+    if gitlink_diff.returncode:
+        raise ValueError('Cannot proceed with a changed or unreadable op-plugin index entry')
+
+    plugin = repo / OP_PLUGIN_PATH
+    if plugin.resolve() != repo.resolve() / OP_PLUGIN_PATH:
+        raise ValueError('op-plugin path must stay inside the torch-npu source tree')
+    if not (plugin / '.git').exists():
+        if plugin.exists() and (not plugin.is_dir() or any(plugin.iterdir())):
+            raise ValueError('op-plugin directory is not an empty or initialized submodule; preserving it')
+        return
+
+    def plugin_git(*args):
+        return command(['git', '-C', plugin, *args], log)
+
+    if Path(plugin_git('rev-parse', '--show-toplevel').stdout.strip()).resolve() != plugin.resolve():
+        raise ValueError('op-plugin is not a Git worktree at the expected path')
+    if plugin_git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none').stdout.strip():
+        raise ValueError('op-plugin has uncommitted/untracked changes; preserving them')
+
+
+def upstream_default_branch(remote, log):
+    head = command(['git', 'ls-remote', '--symref', remote, 'HEAD'], log).stdout
+    match = re.search(r'^ref: refs/heads/(.+)\s+HEAD$', head, re.M)
+    if not match:
+        raise ValueError('Cannot resolve the actual upstream mainline branch')
+    branch = match[1]
+    command(['git', 'check-ref-format', '--branch', branch], log)
+    return branch
+
+
+def configure_fork_origin(git, fork_remote, repository):
+    origin = git('remote', 'get-url', '--all', 'origin', check=False)
+    if origin.returncode and not fork_remote:
+        raise ValueError(f'{repository} needs a personal origin to synchronize its mainline')
+    if not fork_remote:
+        fork_remote = origin.stdout.splitlines()[0]
+    upstream = git('remote', 'get-url', 'upstream').stdout.strip()
+    if fork_remote == upstream:
+        raise ValueError(f'The {repository} fork origin must differ from its upstream')
+    if origin.returncode:
+        git('remote', 'add', 'origin', fork_remote)
+    elif origin.stdout.splitlines() != [fork_remote]:
+        raise ValueError(f'Existing {repository} fork origin differs; preserving it')
+    if git('remote', 'get-url', '--push', '--all', 'origin').stdout.splitlines() != [fork_remote]:
+        raise ValueError(f'Existing {repository} fork origin differs at push time; preserving it')
+
+
+def push_origin_mainline(git, branch):
+    # Name the branch explicitly: the plugin worktree can be detached at the wheel commit.
+    ref = 'refs/heads/' + branch
+    git('push', '--no-follow-tags', '--recurse-submodules=no', 'origin', f'{ref}:{ref}')
+    git('symbolic-ref', 'refs/remotes/upstream/HEAD', 'refs/remotes/upstream/' + branch)
+
+
+def configure_op_plugin_remotes(git, upstream, fork_remote):
+    if fork_remote and fork_remote == upstream:
+        raise ValueError('The op-plugin fork origin must differ from its upstream')
+    names = set(git('remote').stdout.splitlines())
+    origin = git('remote', 'get-url', 'origin').stdout.strip() if 'origin' in names else None
+    if 'upstream' in names:
+        if git('remote', 'get-url', 'upstream').stdout.strip() != upstream:
+            raise ValueError('Existing op-plugin upstream differs; preserving it')
+    elif origin == upstream:
+        git('remote', 'rename', 'origin', 'upstream')
+    else:
+        git('remote', 'add', 'upstream', upstream)
+    configure_fork_origin(git, fork_remote, 'op-plugin')
+
+
+def checkout_op_plugin(repo, parent_commit, log, *, fork_remote=None):
+    entry = command(['git', '-C', repo, 'ls-tree', parent_commit, '--', OP_PLUGIN_PATH], log).stdout
+    metadata, _, _ = entry.partition('\t')
+    fields = metadata.split()
+    if len(fields) != 3 or fields[:2] != ['160000', 'commit']:
+        raise ValueError('torch-npu commit has no op-plugin submodule pointer: ' + parent_commit)
+    expected = fields[2]
+    parent_git = ['git', '-C', repo]
+    upstream = command([*parent_git, 'config', '--blob', parent_commit + ':.gitmodules',
+                        '--get', f'submodule.{OP_PLUGIN_PATH.as_posix()}.url'], log).stdout.strip()
+    plugin = repo / OP_PLUGIN_PATH
+    def git(*args, check=True):
+        return command(['git', '-C', plugin, *args], log, check=check)
+
+    if not (plugin / '.git').exists():
+        command([*parent_git, 'submodule', 'update', '--init', '--checkout', '--', OP_PLUGIN_PATH], log)
+    configure_op_plugin_remotes(git, upstream, fork_remote)
+
+    branch = upstream_default_branch(upstream, log)
+    local_ref = 'refs/heads/' + branch
+    remote_ref = 'refs/remotes/upstream/' + branch
+    git('fetch', '--no-tags', '--no-recurse-submodules', 'upstream', f'+{local_ref}:{remote_ref}')
+    local = git('rev-parse', '--verify', local_ref, check=False)
+    if local.returncode == 0 and git('merge-base', '--is-ancestor', local_ref, remote_ref, check=False).returncode:
+        raise ValueError(f'Local op-plugin {branch} is ahead of or diverged from upstream/{branch}; preserving local commits')
+
+    if git('cat-file', '-e', expected + '^{commit}', check=False).returncode:
+        git('fetch', '--no-tags', '--no-recurse-submodules', 'upstream', expected)
+    git('checkout', '--no-recurse-submodules', '--detach', expected)
+    actual = git('rev-parse', 'HEAD').stdout.strip()
+    if actual != expected:
+        raise ValueError(f'op-plugin HEAD {actual} does not match the torch-npu gitlink {expected}')
+
+    if local.returncode:
+        git('branch', '--track', branch, remote_ref)
+    elif local.stdout.strip() != git('rev-parse', remote_ref).stdout.strip():
+        git('branch', '-f', branch, remote_ref)
+    push_origin_mainline(git, branch)
+    return {'op_plugin_source': relative_path(plugin, ROOT), 'op_plugin_commit': actual}
+
+
 def refresh_torchnpu(remote, log, *, data_root, fork_remote=None):
     if fork_remote and fork_remote == remote:
         raise ValueError("The fork origin must differ from the primary upstream")
@@ -119,8 +240,7 @@ def refresh_torchnpu(remote, log, *, data_root, fork_remote=None):
         if exists:
             if Path(git('rev-parse','--show-toplevel').stdout.strip()).resolve()!=repo.resolve():
                 raise ValueError('torch_npu is not the repository root')
-            if git('status','--porcelain').stdout.strip():
-                raise ValueError('torch-npu has local changes; preserving them without pull')
+            require_clean_source(repo, log)
             names=set(git('remote').stdout.splitlines())
             if 'upstream' in names:
                 if git('remote','get-url','upstream').stdout.strip()!=remote:
@@ -132,32 +252,23 @@ def refresh_torchnpu(remote, log, *, data_root, fork_remote=None):
                 git('remote','add','upstream',remote)
         elif repo.exists() and any(repo.iterdir()):
             raise ValueError('torch_npu directory is nonempty and is not a Git repository')
-        head=command(['git','ls-remote','--symref',remote,'HEAD'],log).stdout
-        match=re.search(r'^ref: refs/heads/(.+)\s+HEAD$',head,re.M)
-        if not match:
-            raise ValueError('Cannot resolve the actual torch-npu mainline branch')
-        branch=match[1]
-        command(['git','check-ref-format','--branch',branch],log)
+        branch = upstream_default_branch(remote, log)
         if not exists:
             command(['git','clone','--origin','upstream','--single-branch','--branch',branch,'--',remote,repo],log)
-        if fork_remote:
-            existing=git('remote','get-url','origin',check=False)
-            if existing.returncode==0:
-                if existing.stdout.strip()!=fork_remote:
-                    raise ValueError('Existing torch-npu fork origin differs; preserving it')
-            else:
-                git('remote','add','origin',fork_remote)
+        configure_fork_origin(git, fork_remote, 'torch-npu')
         if exists:
-            git('fetch','upstream','+refs/heads/'+branch+':refs/remotes/upstream/'+branch)
+            # Fetch the parent without letting Git recurse into the plugin's personal origin.
+            git('fetch','--no-recurse-submodules','upstream','+refs/heads/'+branch+':refs/remotes/upstream/'+branch)
             remote_ref='refs/remotes/upstream/'+branch
             local_ref='refs/heads/'+branch
             if git('show-ref','--verify','--quiet',local_ref,check=False).returncode==0:
                 if git('merge-base','--is-ancestor',local_ref,remote_ref,check=False).returncode:
                     raise ValueError('Local mainline diverged; refusing to reset local commits')
-                git('checkout',branch)
-                git('merge','--ff-only',remote_ref)
+                git('checkout','--no-recurse-submodules',branch)
+                git('-c','submodule.recurse=false','merge','--ff-only',remote_ref)
             else:
-                git('checkout','-b',branch,'--track',remote_ref)
+                git('checkout','--no-recurse-submodules','-b',branch,'--track',remote_ref)
+        push_origin_mainline(git, branch)
         return {'path':str(repo),'commit':git('rev-parse','HEAD').stdout.strip(),
                 'main_branch':branch,'repo':remote,'type':'git-mainline'}
 
@@ -183,7 +294,7 @@ def ensure_torchnpu_commit(commit, log, *, data_root):
         def git(*args, check=True):
             return command(['git','-C',repo,*args],log,check=check)
         if git('cat-file','-e',commit+'^{commit}',check=False).returncode:
-            git('fetch','--no-tags','upstream',commit)
+            git('fetch','--no-tags','--no-recurse-submodules','upstream',commit)
         git('rev-parse','--verify',commit+'^{commit}')
 
 
@@ -208,8 +319,7 @@ def switch_torchnpu_version(repo, version, commit, ref, packaged_commit, log):
     top = Path(git('rev-parse', '--show-toplevel').stdout.strip()).resolve()
     if top != repo.resolve():
         raise ValueError('Source directory is not the torch-npu repository root')
-    if git('status', '--porcelain').stdout.strip():
-        raise ValueError('Source has uncommitted/untracked changes; preserving them without checkout')
+    require_clean_source(repo, log)
     target = ref or commit or packaged_commit
     if target is None:
         resolved = set()
@@ -229,13 +339,13 @@ def switch_torchnpu_version(repo, version, commit, ref, packaged_commit, log):
         if expected and not compatible(selected, expected):
             raise ValueError('Selected source does not match the task/wheel commit')
     git('cat-file', '-e', selected+':torch_npu/__init__.py')
-    git('checkout', 'master')
-    git('checkout', '--detach', selected)
+    git('checkout', '--no-recurse-submodules', 'master')
+    git('checkout', '--no-recurse-submodules', '--detach', selected)
     return {'status':'SOURCE_READY', 'path':relative_path(repo, ROOT),
             'version':version, 'commit':selected}
 
 
-def complete_wheel_sources(wheel, log, *, data_root, result_path=None, ref=None):
+def complete_wheel_sources(wheel, log, *, data_root, result_path=None, ref=None, op_plugin_fork=None):
     """Acquire and switch to the selected wheel source before publishing ready inputs."""
     result_path = Path(result_path) if result_path is not None else None
     if result_path is not None:
@@ -247,9 +357,10 @@ def complete_wheel_sources(wheel, log, *, data_root, result_path=None, ref=None)
         with locked(cache/'.torchnpu-source.lock'):
             result = switch_torchnpu_version(repo, wheel['version'], wheel['commit'],
                                              ref, wheel['commit'], Path(log))
-        result['completed_at'] = datetime.now(timezone.utc).isoformat()
-        if result_path is not None:
-            write_json(result_path, result)
+            result.update(checkout_op_plugin(repo, result['commit'], log, fork_remote=op_plugin_fork))
+            result['completed_at'] = datetime.now(timezone.utc).isoformat()
+            if result_path is not None:
+                write_json(result_path, result)
         return result
     except Exception as error:
         if result_path is not None:
@@ -267,7 +378,8 @@ def complete_sources(path, basic, *, data_root=None, downloader=None, selection=
     updates.update({field:None for field in WHEEL_FIELDS if field in basic})
     if 'pytorch_main_commit' in basic:
         updates['pytorch_main_commit']=None
-    return publish(path,basic,updates,{'sources':sources,'sources_completed_at':datetime.now(timezone.utc).isoformat()},root=ROOT)
+    return publish(path,reset_source_preparation(basic),updates,
+                   {'sources':sources,'sources_completed_at':datetime.now(timezone.utc).isoformat()},root=ROOT)
 
 
 def main(argv=None):
@@ -282,7 +394,7 @@ def main(argv=None):
         with locked(path.parent/'log/.step0-entry.lock'), locked(DATA/'.fetch-framework-inputs.lock'):
             path,basic=load_basic(path,DATA)
             if not args.dry_run:
-                basic=reset_environment(basic)
+                basic=reset_source_preparation(basic)
                 write_json(path,basic)
             downloader,selection=framework.resolve(task_config(basic))
             if args.dry_run:

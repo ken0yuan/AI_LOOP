@@ -9,7 +9,7 @@ import re
 import sys
 
 from preparation_state import locked, write_json
-from prepare_development_branch import ROOT, read_object, git, current_branch, require_clean
+from prepare_development_branch import ROOT, read_object, git, current_branch, plugin_repository, require_clean
 
 API_TASK = re.compile(r'adapt-([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)', re.ASCII)
 
@@ -71,7 +71,15 @@ def dispatch(basic_information, adapt_information, *, root=ROOT):
             raise ValueError('Use the prepared data/source_code/torch_npu repository')
         if current_branch(repo) != branch:
             raise ValueError('Current checkout is not development-branch; do not plan for another branch')
-        require_clean(repo)
+        if control.get('op-plugin-commit'):
+            plugin = plugin_repository(root, repo, basic)
+            require_clean(repo, parent=True)
+            require_clean(plugin)
+            prepared_head = control.get('op-plugin', {}).get('head-commit', control['op-plugin-commit'])
+            if current_branch(plugin) != branch or git(plugin, 'rev-parse', 'HEAD').stdout.strip() != prepared_head:
+                raise ValueError('op-plugin branch or commit changed since Step 3')
+        else:
+            require_clean(repo)
         if git(repo, 'rev-parse', 'HEAD').stdout.strip() != control.get('head-commit'):
             raise ValueError('Development branch changed since Step 3; reconcile its prepared result first')
         adapt['adapt-plan'] = {'step1': {'agentname': 'api-adaptation', 'task-branches': tasks}}

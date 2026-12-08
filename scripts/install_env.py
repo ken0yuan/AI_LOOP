@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
-from preparation_state import relative_path, locked, reset_environment, write_json, require_nightly_task
+from preparation_state import OP_PLUGIN_FIELDS, relative_path, locked, reset_environment, write_json, require_nightly_task
 from pip._internal.network.session import PipSession
 from pip._internal.req.req_file import parse_requirements
 from pip._vendor.packaging.utils import canonicalize_name
@@ -145,6 +145,8 @@ def task_inputs(run_dir):
         source = read_json(source_record)
         if not isinstance(source, dict) or source.get('status') != 'SOURCE_READY':
             raise ValueError('TorchNPU source checkout is incomplete; expected SOURCE_READY')
+        if any(not task.get(key) or task[key] != source.get(key) for key in OP_PLUGIN_FIELDS):
+            raise ValueError('op-plugin source or commit is missing or differs from the Step 0 checkout record; prepare inputs again')
     return task
 
 

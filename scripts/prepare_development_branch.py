@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from branch_mapping import branch_group, grouped_mapping
 from preparation_state import locked, write_json
 
 ROOT = Path(__file__).resolve().parents[1]
+OP_PLUGIN = Path('third_party/op-plugin')
 PENDING = {'PREPARING', 'MERGE_CONFLICT', 'MERGE_PENDING', 'FAILED'}
 READY = {'BRANCH_READY', 'EXISTING_BRANCHES_READY'}
 
@@ -36,7 +38,7 @@ def read_object(path):
 
 def git(repo, *args, check=True):
     result = subprocess.run(
-        ['git', '-C', str(repo), '-c', 'merge.autoStash=false', *args],
+        ['git', '-C', str(repo), '-c', 'merge.autoStash=false', '-c', 'submodule.recurse=false', *args],
         capture_output=True, text=True, encoding='utf-8', errors='replace',
         env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_MERGE_AUTOEDIT='no'), timeout=900)
     if check and result.returncode:
@@ -76,25 +78,90 @@ def operation_paths(repo):
             if (directory / name).exists()}
 
 
-def require_clean(repo):
-    if git(repo, 'status', '--porcelain', '--untracked-files=all').stdout:
-        raise ValueError('Source has uncommitted/untracked changes; preserve and finish them first')
+def require_clean(repo, *, parent=False):
+    # A different checked-out plugin commit is expected. A staged gitlink change is user work.
+    args = ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']
+    if parent:
+        args.extend(['--', '.', f':(exclude){OP_PLUGIN}'])
+        if git(repo, 'diff', '--cached', '--quiet', '--ignore-submodules=none', '--', OP_PLUGIN.as_posix(),
+               check=False).returncode:
+            raise ValueError('torch_npu has a staged or conflicted op-plugin pointer; preserving it')
+        entry = git(repo, 'ls-files', '--stage', '--', OP_PLUGIN.as_posix()).stdout
+        if not entry.startswith('160000 ') or not entry.rstrip().endswith(' 0\t' + OP_PLUGIN.as_posix()):
+            raise ValueError('torch_npu does not track op-plugin as a submodule')
+    if git(repo, *args).stdout:
+        raise ValueError(f'{repo.name} has uncommitted/untracked changes; preserve and finish them first')
 
 
-def check_master(repo, baseline):
-    current = refs(repo).get('refs/heads/master')
-    if current and current != baseline:
-        result = git(repo, 'merge-base', '--is-ancestor', current, baseline, check=False)
-        if result.returncode:
-            raise ValueError('Local master is ahead of or diverged from upstream/master; preserving local commits')
-    return current
+def plugin_repository(root, parent, basic):
+    plugin = parent / OP_PLUGIN
+    source = basic.get('op_plugin_source')
+    if (not isinstance(source, str) or not source or (root / source).resolve() != plugin
+            or not (plugin / '.git').exists()
+            or Path(git(plugin, 'rev-parse', '--show-toplevel').stdout.strip()).resolve() != plugin):
+        raise ValueError(f'op-plugin repository is missing or differs from the Step 0 source: {plugin}')
+    return plugin
 
 
-def sync_master(repo, baseline):
-    if check_master(repo, baseline) != baseline:
-        # The target development branch is already checked out. This only
-        # fast-forwards master and also respects other worktrees using master.
-        git(repo, 'branch', '--no-track', '-f', 'master', baseline)
+def prepared_mainline(repo, available):
+    prefix = 'refs/remotes/upstream/'
+    head = git(repo, 'symbolic-ref', '--quiet', prefix + 'HEAD', check=False).stdout.strip()
+    if head.startswith(prefix):
+        branch = head[len(prefix):]
+    else:
+        # Older Step 0 checkouts may only have the fetched default branch.
+        candidates = [name[len(prefix):] for name in available if name.startswith(prefix)
+                      and has_local_branch(available, name[len(prefix):])]
+        if len(candidates) != 1:
+            raise ValueError(f'{repo.name}: cannot identify the local upstream default branch; rerun Step 0')
+        branch = candidates[0]
+    baseline = available.get('refs/heads/' + branch)
+    if not baseline or baseline != available.get(prefix + branch):
+        raise ValueError(f'{repo.name}: local {branch} differs from the Step 0 mainline; preserving local commits')
+    return branch, baseline
+
+
+def require_sources(repo, sources, available):
+    for branch in sources:
+        if not has_local_branch(available, branch):
+            raise ValueError(f'{repo.name}: mapped development branch is missing: {branch}')
+
+
+def plugin_source_refs(repo, path, sources, available):
+    refs_by_branch = {name: 'refs/heads/' + name for name in sources if has_local_branch(available, name)}
+    missing = set(sources) - refs_by_branch.keys()
+    if missing:
+        for record in path.parent.parent.glob('*/adapt-information.json'):
+            prior = read_object(record)
+            control = prior.get('git-control', {})
+            name = prior.get('development-branch') or control.get('branch')
+            if name not in missing:
+                continue
+            progress = control.get('op-plugin', {})
+            receipt = record.parent / 'opplugin/pr.json'
+            if receipt.is_file():
+                published = read_object(receipt)
+                if published.get('head') != name:
+                    raise ValueError(f'{name}: plugin PR receipt belongs to a different branch')
+                commit = published['commit']
+            elif progress.get('released-commit'):
+                commit = progress['released-commit']
+            elif progress.get('head-commit') and progress['head-commit'] != control.get('op-plugin-commit'):
+                commit = progress['head-commit']
+            elif control.get('op-plugin-commit') or progress.get('checkout-done'):
+                raise ValueError(f'{repo.name}: mapped development branch is missing: {name}')
+            else:
+                continue  # The old batch only prepared torch_npu.
+            if (not re.fullmatch('[0-9a-f]{40}', commit)
+                    or git(repo, 'cat-file', '-e', commit + '^{commit}', check=False).returncode):
+                raise ValueError(f'{name}: recorded op-plugin commit is unavailable: {commit}')
+            if refs_by_branch.setdefault(name, commit) != commit:
+                raise ValueError(f'{name}: conflicting recorded op-plugin commits')
+        for name in missing - refs_by_branch.keys():
+            remote = 'refs/remotes/origin/' + name
+            if git(repo, 'show-ref', '--verify', '--quiet', remote, check=False).returncode == 0:
+                refs_by_branch[name] = remote
+    return list(dict.fromkeys(refs_by_branch[name] for name in sources if name in refs_by_branch))
 
 
 def normalize_task_branches(value, *, allow_empty=False):
@@ -124,21 +191,11 @@ def load_mapping(path, repo, group):
     return groups
 
 
-def plan(repo, request, mapping, available, group):
-    master = available.get('refs/heads/master')
-    if not master:
-        raise ValueError('Local master is missing; finish Step 0 source preparation first')
-    # Step 0 already updated master before checking out the wheel commit.
-    # Compare against its cached upstream record without contacting the remote.
-    prepared_master = available.get('refs/remotes/upstream/master')
-    if prepared_master:
-        check_master(repo, prepared_master)
+def plan(request, mapping, branch_refs, group):
     sources, existing, remaining = [], [], []
     for alias in request:
         branch = mapping.get(alias)
         if branch is not None:
-            if not has_local_branch(available, branch):
-                raise ValueError('Mapped development branch is missing: ' + branch)
             if branch not in sources:
                 sources.append(branch)
             existing.append(alias)
@@ -150,15 +207,15 @@ def plan(repo, request, mapping, available, group):
             'status': 'PREPARING', 'action': 'STOP', 'workflow-version': 2,
             'mode': 'EXISTING_ONLY', 'requested-branches': list(request),
             'existing-branches': existing, 'remaining-branches': [],
-            'source-branches': sources, 'base-commit': master,
+            'source-branches': sources,
             'original-mappings': {alias: mapping.get(alias) for alias in aliases},
         }
     while True:
         target = f'adapt-{group}-set-' + uuid.uuid4().hex[:12]
-        if not has_local_branch(available, target) and target not in mapping.values():
+        if target not in mapping.values() and all(not has_local_branch(refs_by_repo, target)
+                                                  for refs_by_repo in branch_refs.values()):
             break
     action = 'CREATE' if not sources else 'EXTEND'
-    git(repo, 'check-ref-format', '--branch', target)
     return {
         'status': 'PREPARING', 'branch': target, 'action': action,
         'workflow-version': 2,
@@ -166,8 +223,7 @@ def plan(repo, request, mapping, available, group):
         'requested-branches': list(request),
         'existing-branches': existing, 'remaining-branches': remaining,
         'source-branches': sources,
-        'checkout-base': 'refs/heads/' + sources[0] if remaining and sources else 'refs/heads/master',
-        'base-commit': master, 'original-mappings': {alias: mapping.get(alias) for alias in aliases},
+        'original-mappings': {alias: mapping.get(alias) for alias in aliases},
         'checkout-done': False,
     }
 
@@ -196,9 +252,10 @@ def pending_merge(repo, path, adapt, state):
     conflicts = git(repo, 'diff', '--name-only', '--diff-filter=U').stdout.splitlines()
     state['status'] = 'MERGE_CONFLICT' if conflicts else 'MERGE_PENDING'
     state['conflict-files'] = conflicts
+    state['conflict-repository'] = repo.name
     save_state(path, adapt, state)
     return {'status': state['status'], 'development-branch': state['branch'],
-            'conflict-files': conflicts,
+            'conflict-files': conflicts, 'conflict-repository': repo.name,
             'message': 'Resolve and complete the merge on this branch, then rerun the same command'}
 
 
@@ -217,17 +274,7 @@ def normalize_checkpoint(state):
     for field in ('requested-branches', 'existing-branches', 'remaining-branches'):
         if field in state:
             state[field] = normalize_task_branches(state[field], allow_empty=True)
-    sources = state['source-branches']
-    state['checkout-base'] = ('refs/heads/' + sources[0]
-                              if state['remaining-branches'] and sources else 'refs/heads/master')
     return state
-
-
-def refresh_completed_sources(state, mapping, repo):
-    # Source branches remain usable after their completed task records are removed.
-    if any(original in state['source-branches'] and mapping.get(task) is None
-           for task, original in state['original-mappings'].items()):
-        state['base-commit'] = refs(repo)['refs/heads/master']
 
 
 def result_from_state(state):
@@ -241,12 +288,7 @@ def result_from_state(state):
     return result
 
 
-def stop_existing_tasks(repo, path, adapt, state):
-    if operation_paths(repo):
-        raise ValueError('Finish the existing Git operation before ending this task')
-    available = refs(repo)
-    if any(not has_local_branch(available, source) for source in state['source-branches']):
-        raise ValueError('A previously mapped local branch is missing')
+def stop_existing_tasks(path, adapt, state):
     # Case one is a lookup-only exit: no development branch is selected.
     for key in ('branch', 'checkout-base', 'checkout-done', 'head-commit', 'error', 'conflict-files'):
         state.pop(key, None)
@@ -262,51 +304,82 @@ def stop_existing_tasks(repo, path, adapt, state):
     return result_from_state(state)
 
 
-def execute(repo, path, adapt, state, mapping_path, mapping):
-    if state['mode'] == 'EXISTING_ONLY':
-        return stop_existing_tasks(repo, path, adapt, state)
-    validate_mapping_snapshot(state, mapping)
+def prepare_tree(repo, mainline, source_refs, progress, path, adapt, state):
     branch = state['branch']
-    operations = operation_paths(repo)
-    if operations - {'MERGE_HEAD'}:
-        raise ValueError('An unrelated Git operation is in progress: ' + ', '.join(sorted(operations)))
-    if 'MERGE_HEAD' in operations:
-        if not state['checkout-done'] or current_branch(repo) != branch:
-            raise ValueError('The pending merge does not belong to this preparation')
+    if 'MERGE_HEAD' in operation_paths(repo):
         return pending_merge(repo, path, adapt, state)
-    require_clean(repo)
-    check_master(repo, state['base-commit'])
-    if state['checkout-done']:
-        if current_branch(repo) != branch:
-            raise ValueError('Pending preparation requires staying on branch ' + branch)
-    else:
-        available = refs(repo)
-        if current_branch(repo) != branch:
-            if 'refs/heads/' + branch in available:
-                git(repo, 'checkout', branch)
-            elif state['action'] == 'REUSE':
-                raise ValueError('Mapped local development branch is missing: ' + branch)
-            else:
-                git(repo, 'checkout', '--no-track', '-b', branch, state['checkout-base'])
-        state['checkout-done'] = True
+    base = source_refs[0] if source_refs else 'refs/heads/' + mainline
+    progress['checkout-base'] = base
+    if current_branch(repo) != branch:
+        if progress.get('released-commit') and not has_local_branch(refs(repo), branch):
+            git(repo, 'checkout', '--no-track', '-b', branch, progress['released-commit'])
+        elif progress.get('checkout-done'):
+            git(repo, 'checkout', branch)
+        else:
+            git(repo, 'checkout', '--no-track', '-b', branch, base)
+    if not progress.get('checkout-done'):
+        progress['checkout-done'] = True
         save_state(path, adapt, state)
-    sync_master(repo, state['base-commit'])
-    # One agent owns the repository and tasks are serial: local branches are
-    # authoritative, so retries use their current local state directly.
-    required_refs = ['refs/heads/master'] + ['refs/heads/' + source for source in state['source-branches']]
-    for source_ref in required_refs:
-        if ancestor(repo, source_ref):
+
+    for ref in ['refs/heads/' + mainline, *source_refs]:
+        if ancestor(repo, ref):
             continue
-        result = git(repo, 'merge', '--no-edit', source_ref, check=False)
+        result = git(repo, 'merge', '--no-edit', ref, check=False)
         if result.returncode:
             if 'MERGE_HEAD' in operation_paths(repo):
                 return pending_merge(repo, path, adapt, state)
-            raise RuntimeError((result.stderr or result.stdout).strip()[-3000:])
-    if operation_paths(repo):
-        raise ValueError('Git operation is not complete')
-    require_clean(repo)
-    if current_branch(repo) != branch or not all(ancestor(repo, source_ref) for source_ref in required_refs):
-        raise ValueError('Development branch does not include all required source commits')
+            raise RuntimeError(f'{repo.name}: ' + (result.stderr or result.stdout).strip()[-3000:])
+
+
+def execute(repo, plugin, path, adapt, state, mapping_path, mapping, branch_refs):
+    branch = state.get('branch')
+    sources = state['source-branches']
+    lookup_only = state['mode'] == 'EXISTING_ONLY'
+    trees = ((repo, state), (plugin, state.setdefault('op-plugin', {})))
+    source_refs = {}
+    # Validate both worktrees before changing either one.
+    for tree, progress in trees:
+        available = branch_refs[tree]
+        mainline, baseline = prepared_mainline(tree, available)
+        if mainline in sources or branch == mainline:
+            raise ValueError(f'{tree.name}: the mainline cannot be a task branch')
+        if tree == plugin:
+            source_refs[tree] = plugin_source_refs(tree, path, sources, available)
+        else:
+            require_sources(tree, sources, available)
+            source_refs[tree] = ['refs/heads/' + name for name in sources]
+        if branch and (progress.get('checkout-done') or branch in mapping.values()):
+            if tree != plugin or not progress.get('released-commit'):
+                require_sources(tree, [branch], available)
+            if branch in mapping.values():
+                progress['checkout-done'] = True
+        ops = operation_paths(tree)
+        if ops:
+            if not (ops == {'MERGE_HEAD'} and branch and progress.get('checkout-done')
+                    and current_branch(tree) == branch):
+                raise ValueError(f'{tree.name}: finish the existing Git operation before preparing a branch')
+        else:
+            require_clean(tree, parent=(tree == repo))
+        progress.update({'mainline': mainline, 'base-commit': baseline})
+
+    if lookup_only:
+        return stop_existing_tasks(path, adapt, state)
+    validate_mapping_snapshot(state, mapping)
+    for tree, progress in trees:
+        result = prepare_tree(tree, progress['mainline'], source_refs[tree], progress, path, adapt, state)
+        if result is not None:
+            return result
+
+    heads = {}
+    for tree, progress in trees:
+        require_clean(tree, parent=(tree == repo))
+        if operation_paths(tree) or current_branch(tree) != branch:
+            raise ValueError(f'{tree.name}: checkout is not ready on {branch}')
+        for ref in ['refs/heads/' + progress['mainline'], *source_refs[tree]]:
+            if not ancestor(tree, ref):
+                raise ValueError(f'{tree.name}: {branch} does not include {ref}')
+        heads[tree] = git(tree, 'rev-parse', 'HEAD').stdout.strip()
+
     # Read again before publication; preserve unrelated task mappings.
     group = state['branch-group']
     groups = load_mapping(mapping_path, repo, group)
@@ -320,7 +393,12 @@ def execute(repo, path, adapt, state, mapping_path, mapping):
     state['status'] = 'BRANCH_READY'
     state['message'] = ('已准备本次开发分支，刷新映射并从task-branches移除原已对应项。'
                         '依赖分支PR中的测试按要求暂不执行，移除不代表测试通过；剩余项交给后续开发。')
-    state['head-commit'] = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    state['head-commit'] = heads[repo]
+    # Step 4 compares against the prepared branch before this batch's first edit.
+    state.setdefault('op-plugin-commit', heads[plugin])
+    state['op-plugin']['head-commit'] = heads[plugin]
+    state['op-plugin'].pop('released-commit', None)
+    state.pop('conflict-repository', None)
     state.pop('error', None)
     state.pop('conflict-files', None)
     adapt['git-control'] = state
@@ -371,22 +449,24 @@ def prepare(basic_information, *, root=ROOT):
                 raise ValueError('Step 0 environment group differs from the saved branch preparation')
             if request not in (state['requested-branches'], state['remaining-branches']):
                 raise ValueError('Task selection changed during a pending preparation; finish the original operation first')
-            refresh_completed_sources(state, mapping, repo)
         elif isinstance(previous, dict) and previous.get('status') in PENDING:
             raise ValueError('This pending preparation uses the previous workflow; preserve and reconcile it before restarting')
         else:
-            if operation_paths(repo):
-                raise ValueError('Finish the existing Git operation before preparing a new branch')
-            require_clean(repo)
-            state = plan(repo, request, mapping, refs(repo), group)
-            state['branch-group'] = group
-            save_state(path, adapt, state)
+            state = None
         try:
-            return execute(repo, path, adapt, state, mapping_path, mapping)
+            plugin = plugin_repository(root, repo, basic)
+            branch_refs = {tree: refs(tree) for tree in (repo, plugin)}
+            if state is None or (state['mode'] == 'EXISTING_ONLY' and
+                                 any(mapping.get(task) != state['original-mappings'].get(task) for task in request)):
+                state = plan(request, mapping, branch_refs, group)
+                state['branch-group'] = group
+                save_state(path, adapt, state)
+            return execute(repo, plugin, path, adapt, state, mapping_path, mapping, branch_refs)
         except Exception as error:
-            state['status'] = 'FAILED'
-            state['error'] = str(error)
-            save_state(path, adapt, state)
+            if state is not None:
+                state['status'] = 'FAILED'
+                state['error'] = str(error)
+                save_state(path, adapt, state)
             raise
 
 
