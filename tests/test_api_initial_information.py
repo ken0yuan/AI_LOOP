@@ -153,6 +153,15 @@ class InitialInformationTests(unittest.TestCase):
         report = '| 0 910B4 | OK |\n| 0 0 | 0000:C1:00.0 |\n| 1 910B4 | OK |\n| 0 1 | 0000:C2:00.0 |'
         self.assertEqual(prepare.read_chip_type(report), 'Ascend910B4')
 
+    def test_dual_column_npu_smi_and_process_rows(self):
+        report = '\n'.join([
+            '| NPU ID | Name             | Health |',
+            '| 0      | Ascend950DT      | OK     |',
+            '| 1      | Ascend950DT      | OK     |',
+            '| 0      | 3041914          | python3.12 | 3685 | NA |',
+        ])
+        self.assertEqual(prepare.read_chip_type(report), 'Ascend950DT')
+
     def test_configured_chip_cannot_replace_detected_hardware(self):
         self.f.config['chip_type'] = 'Ascend910B2'
         task = self.f.seed()

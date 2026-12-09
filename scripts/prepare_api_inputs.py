@@ -109,7 +109,7 @@ def merge_requirements(defaults, required, config, torch_version=None, nightly=F
 
 def read_chip_type(npu_smi_output):
     """Read device names from NPU summary rows, without a configured fallback."""
-    names = re.findall(r'^\s*\|\s*\d+\s+((?:Ascend\s*)?\d{3}[A-Za-z0-9_-]*)\s*\|',
+    names = re.findall(r'^\s*\|\s*\d+(?:\s*\|\s*|\s+)((?:Ascend\s*)?\d{3}[A-Za-z][A-Za-z0-9_-]*)\s*\|',
                        npu_smi_output, re.M | re.I)
     chips = {'Ascend' + re.sub(r'^Ascend\s*', '', name, flags=re.I).upper()
              for name in names}
