@@ -6,7 +6,6 @@
     "adapt-torch.Event.ipc_handle": "adapt-nightly-set-090ad7506212",
     "adapt-torch.cuda.execute_on_streams": "adapt-nightly-set-090ad7506212",
     "adapt-torch.cuda.memory.MemPool.from_py_allocator": "adapt-nightly-set-090ad7506212",
-    "adapt-torch.distributed.fsdp.sharded_grad_scaler.ShardedGradScaler.scale": "adapt-nightly-set-090ad7506212",
     "adapt-torch.nn.attention.enable_cudnn_sdp_python": "adapt-nightly-set-090ad7506212"
   },
   "2.15": {
