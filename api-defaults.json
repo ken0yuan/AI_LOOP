@@ -4,6 +4,7 @@
   "os": "ubuntu22.04",
   "architecture": "aarch64",
   "pytorch_repo": "https://github.com/pytorch/pytorch.git",
+  "github_proxy": "socks5h://127.0.0.1:13128",
   "torch_npu_repo": "https://gitcode.com/Ascend/pytorch.git",
   "obs_prefix": "obs://pytorch-torchnpu/7day-cache/",
   "pytorch_source_obs_prefix": "obs://pytorch-ci-cache/7day-cache/",
